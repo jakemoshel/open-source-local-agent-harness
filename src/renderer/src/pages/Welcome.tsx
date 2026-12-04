@@ -33,7 +33,7 @@ function Permissions() {
   useEffect(() => { const t = setInterval(() => void reload(), 2000); return () => clearInterval(t) }, [reload])
   return (
     <div className="space-y-3">
-      <p className="text-sm text-fg-2">Agents run as part of Jarvis, so they get the access you give the app. Add <strong>Mac Mini Jarvis</strong> in each pane and switch it on. All optional.</p>
+      <p className="text-sm text-fg-2">Agents run as part of Jarvis, so they get the access you give the app. Add <strong>Jarvis Community</strong> in each pane and switch it on. All optional.</p>
       {permissions.map((p) => (
         <Card key={p.key} className="flex items-center gap-3 p-4">
           <div className="flex-1">

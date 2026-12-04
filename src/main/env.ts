@@ -61,7 +61,7 @@ export function listEnv(): EnvEntry[] {
   })
 }
 
-/** withEnvFile: false leaves out ~/.jarvis/.env, for runs that must not see the user's secrets. */
+/** withEnvFile: false leaves out ~/.jarvis-community/.env, for runs that must not see the user's secrets. */
 export function agentEnv(extra: Record<string, string> = {}, { withEnvFile = true } = {}): Record<string, string> {
   const out: Record<string, string> = {}
   const inherited = isOwner() ? { ...process.env, ...loginEnv() } : Object.fromEntries(['HOME', 'USER', 'LOGNAME', 'SHELL', 'TMPDIR', 'LANG', 'LC_ALL'].flatMap((key) => process.env[key] ? [[key, process.env[key]!]] : []))

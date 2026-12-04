@@ -31,7 +31,7 @@ function open(): Promise<Socket> {
       for (const p of pending.values()) p.reject(err)
       pending.clear()
       sock = null
-      reject(new Error(`Mac Mini Jarvis is not running (${err.message})`))
+      reject(new Error(`Jarvis Community is not running (${err.message})`))
     })
     s.on('close', () => {
       sock = null
@@ -82,7 +82,7 @@ async function onRequest(req: { id?: number | string; method: string; params?: R
         protocolVersion: (req.params?.protocolVersion as string) ?? PROTOCOL,
         capabilities: { tools: { listChanged: false } },
         serverInfo: { name: 'harness', version: '0.1.0' },
-        instructions: 'Inspect and change Mac Mini Jarvis itself. harness_ops lists operations; harness_call runs one.'
+        instructions: 'Inspect and change Jarvis Community itself. harness_ops lists operations; harness_call runs one.'
       })
     case 'ping':
       return reply({})

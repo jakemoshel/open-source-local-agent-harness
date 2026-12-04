@@ -3,7 +3,7 @@ import { join } from 'node:path'
 import { ROOT_HOME } from '../profile-context'
 
 /**
- * Fixed ingress identities, read once from ~/.jarvis/owner.json ({"phone": "+15551234567", "slack": "U0123ABCD"}) or
+ * Fixed ingress identities, read once from ~/.jarvis-community/owner.json ({"phone": "+15551234567", "slack": "U0123ABCD"}) or
  * JARVIS_OWNER_PHONE / JARVIS_OWNER_SLACK. No harness operation writes them, so message text, profile edits and legacy
  * allowlists cannot grant access. An identity left unset blocks that gateway entirely.
  */

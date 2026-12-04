@@ -10,6 +10,6 @@ try {
   const text = err instanceof Error ? (err.stack ?? err.message) : String(err)
   appendFileSync(join(dir, 'main.log'), `[${new Date().toISOString()}] startup failed\n${text}\n`)
   await app.whenReady()
-  dialog.showErrorBox('Mac Mini Jarvis could not start', `${text}\n\nLog: ${join(dir, 'main.log')}`)
+  dialog.showErrorBox('Jarvis Community could not start', `${text}\n\nLog: ${join(dir, 'main.log')}`)
   app.exit(1)
 }

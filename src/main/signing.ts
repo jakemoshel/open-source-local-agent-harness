@@ -6,7 +6,7 @@ import { promisify } from 'node:util'
 import { ROOT_HOME } from './profile-context'
 
 const run = promisify(execFile)
-const NAME = 'Mac Mini Jarvis Local Signing'
+const NAME = 'Jarvis Community Local Signing'
 
 /**
  * A self-signed code-signing identity kept in Jarvis's own keychain. Ad-hoc signatures change with every

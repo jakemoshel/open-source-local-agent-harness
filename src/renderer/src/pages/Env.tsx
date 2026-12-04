@@ -97,7 +97,7 @@ export function Env() {
     <>
       <PageHeader
         title="Environment"
-        description="~/.jarvis/.env"
+        description="~/.jarvis-community/.env"
         actions={
           <>
             {info && (
