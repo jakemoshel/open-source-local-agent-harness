@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { chmodSync, existsSync, mkdirSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -25,7 +25,19 @@ export const paths = {
   socket: Buffer.byteLength(join(HOME, 'control.sock')) < 100 ? join(HOME, 'control.sock') : join(tmpdir(), `jarvis-${createHash('sha1').update(HOME).digest('hex').slice(0, 10)}.sock`)
 }
 
+export let migratedFromLegacy = false
+
 export function ensureDirs(): void {
+  const legacy = join(homedir(), '.ea-harness')
+  if (!process.env.JARVIS_HOME && !existsSync(HOME) && existsSync(legacy)) {
+    renameSync(legacy, HOME)
+    migratedFromLegacy = true
+    for (const f of [paths.config, paths.schedules, paths.mcp, paths.safeguards]) {
+      if (!existsSync(f)) continue
+      const text = readFileSync(f, 'utf8')
+      if (text.includes(legacy)) writeFileSync(f, text.split(legacy).join(HOME))
+    }
+  }
   for (const d of [paths.home, paths.memories, paths.skills, paths.data, paths.logs, paths.backups]) {
     mkdirSync(d, { recursive: true })
   }

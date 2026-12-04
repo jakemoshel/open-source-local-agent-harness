@@ -116,7 +116,7 @@ function GatewayCard({ g, envKeys }: { g: Row; envKeys: Set<string> }) {
               </>
             ) : (
               <div className="text-[13px] text-fg-2">
-                Reads new messages from Messages on this Mac and replies through Messages.app. Needs <b>Full Disk Access</b> for Jarvis Community and permission to control Messages.
+                Reads new messages from Messages on this Mac and replies through Messages.app. Needs <b>Full Disk Access</b> for Mac Mini Jarvis and permission to control Messages.
               </div>
             )}
             <Field label="Allowed senders" hint="Numbers or Apple IDs.">

@@ -8,7 +8,7 @@ import { familyRef } from '@shared/model-family'
 import type { HarnessConfig, McpServerEntry, Safeguards, Schedule } from '@shared/types'
 import { bus } from './bus'
 import { audit } from './db'
-import { paths } from './paths'
+import { migratedFromLegacy, paths } from './paths'
 import { bindProfile, isOwner } from './profile-context'
 
 const provider = z.enum(['claude', 'codex'])
@@ -122,23 +122,23 @@ export const configSchema = z.object({
   timezone: z.string().default(Intl.DateTimeFormat().resolvedOptions().timeZone),
   ui: z
     .object({
-      launchAtLogin: z.boolean().default(false),
+      launchAtLogin: z.boolean().default(true),
       keepRunningInTray: z.boolean().default(true),
-      keepAlive: z.boolean().default(false),
+      keepAlive: z.boolean().default(true),
       theme: z.enum(['light', 'dark', 'system']).default('light'),
       /** First-run setup finished or skipped; the app opens on /welcome until then. */
       onboarded: z.boolean().default(false)
     })
-    .default({ launchAtLogin: false, keepRunningInTray: true, keepAlive: false, theme: 'light', onboarded: false }),
+    .default({ launchAtLogin: true, keepRunningInTray: true, keepAlive: true, theme: 'light', onboarded: false }),
   update: z
     .object({
-      auto: z.boolean().default(false),
+      auto: z.boolean().default(true),
       checkHours: z.number().min(1).max(168).default(6),
       sourceDir: z.string().optional(),
       branch: z.string().regex(/^[\w./-]+$/).default('main'),
       signingIdentity: z.string().optional()
     })
-    .default({ auto: false, checkHours: 6, branch: 'main' }),
+    .default({ auto: true, checkHours: 6, branch: 'main' }),
   maxRunMinutes: z.number().int().min(5).max(24 * 60).default(180),
   failover: z.boolean().default(true),
   /** Run each stdio MCP server once in Jarvis and let every agent connect to it over localhost, instead of one copy per run. */
@@ -153,7 +153,7 @@ export const configSchema = z.object({
       curateCron: z.string().default('0 18 * * 0')
     })
     .default({ reflect: true, minToolCalls: 5, minTasksBetween: 10, cooldownHours: 6, curate: true, curateCron: '0 18 * * 0' }),
-  /** Opt-in local repairs for the harness. Verified changes are committed locally. */
+  /** Fixes for the harness's own bugs, verified and pushed to update.branch, then installed by the updater. Packaged builds only. */
   selfRepair: rsiSettingsSchema.default(RSI_DEFAULTS),
   /** Set once saved exact model ids were turned into family refs that follow new releases. */
   modelRefs: z.literal('family').optional()
@@ -424,6 +424,11 @@ export function loadAll(): void {
   for (const f of Object.values(files)) {
     f.load()
     f.watch()
+  }
+  if (migratedFromLegacy) {
+    const have = new Set(files.schedules.value.schedules.map((s) => s.id))
+    const missing = DEFAULT_SCHEDULES.filter((s) => !have.has(s.id))
+    if (missing.length) files.schedules.write({ schedules: [...files.schedules.value.schedules, ...missing] })
   }
   ensureGranolaArchiveSchedule()
   migrateModelRefs()

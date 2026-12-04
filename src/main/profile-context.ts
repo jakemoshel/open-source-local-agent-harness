@@ -2,7 +2,7 @@ import { AsyncLocalStorage } from 'node:async_hooks'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 
-export const ROOT_HOME = process.env.JARVIS_HOME ?? join(homedir(), '.jarvis-community')
+export const ROOT_HOME = process.env.JARVIS_HOME ?? join(homedir(), '.jarvis')
 export const OWNER_ID = 'owner'
 const scope = new AsyncLocalStorage<string>()
 export const profileId = () => scope.getStore() ?? OWNER_ID

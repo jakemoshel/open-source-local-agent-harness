@@ -1,10 +1,10 @@
 {
-  "name": "jarvis-community",
-  "productName": "Jarvis Community",
-  "version": "0.1.1",
+  "name": "mac-mini-jarvis",
+  "productName": "Mac Mini Jarvis",
+  "version": "0.1.0",
   "private": true,
   "description": "Local agent harness for Claude Code and Codex subscriptions",
-  "author": "Jake Moshel",
+  "author": "",
   "main": "out/main/boot.js",
   "type": "module",
   "scripts": {
@@ -26,7 +26,7 @@
     "better-sqlite3": "^13.0.3",
     "croner": "^10.0.1",
     "dotenv": "^18.0.4",
-    "undici": "7.30.5",
+    "undici": "7.30.0",
     "yaml": "^2.9.1",
     "zod": "^4.6.5"
   },
@@ -54,8 +54,8 @@
     "vite": "^7.3.6"
   },
   "build": {
-    "appId": "com.jarviscommunity.app",
-    "productName": "Jarvis Community",
+    "appId": "com.macminijarvis.app",
+    "productName": "Mac Mini Jarvis",
     "afterPack": "scripts/verify-package.mjs",
     "directories": {
       "output": "dist",

@@ -1,12 +1,10 @@
-# Jarvis Community
+# Mac Mini Jarvis
 
 A local Mac app that runs Claude Code and Codex as a personal agent, on your subscriptions only. It covers chat, iMessage (BlueBubbles) and Slack gateways, schedules, MCP servers, linked Markdown memory, a Granola meeting archive, skills, safeguards, a self-improvement loop, and a Hermes importer.
 
-Jarvis Community starts with a fresh data directory at `~/.jarvis-community`. Gateways, login startup, automatic updates, and self-repair are opt-in.
-
 ## Requirements
 
-- Apple silicon Mac and Node 22.12+
+- Apple silicon Mac, Node 22+
 - A Claude subscription and a ChatGPT subscription for the providers you use. In Settings → Agents, click **Install missing CLIs**, then **Sign in** for each provider. Jarvis shows a sign-in link you can open on any device.
 - Each profile connects its own subscriptions from anywhere. For member profiles, you press **Connect** on Settings → Profiles and **Send link**. The CLI runs on the Mac mini under that profile's own login store, and only the link leaves it. For Codex, they enter the one-time code shown. For Claude, they send back the code from the approval page. Jarvis catches that code before it reaches the agent or any transcript. `/connect cancel` stops a waiting sign-in.
 
@@ -15,15 +13,15 @@ API billing is never used. `ANTHROPIC_*`, `OPENAI_*`, `CODEX_API_KEY` and other 
 ## Install on the Mac mini
 
 ```sh
-git clone https://github.com/jakemoshel/open-source-local-agent-harness.git ~/jarvis-harness
+git clone <this repo> ~/jarvis-harness
 cd ~/jarvis-harness
-npm ci
+npm install
 npm run dist
 open dist/*.dmg
 ```
 
-1. Drag **Jarvis Community** to Applications. The app is unsigned, so the first time you open it, right-click it and choose **Open**.
-2. Grant **Full Disk Access** in Settings → Permissions if you enable features that need it, such as reading Messages.app. Agents run as child processes and inherit the app’s access.
+1. Drag **Mac Mini Jarvis** to Applications. The app is unsigned, so the first time you open it, right-click it and choose **Open**.
+2. Settings → Permissions: add the app to **Full Disk Access**, the same access Terminal has. Agents run as its child processes and inherit it.
 3. Settings → System: "Run as a macOS startup service" installs a LaunchAgent. Jarvis then starts at login, lives in the menu bar (▲), and restarts if it crashes.
 
 Use **⌘Q** to quit Jarvis. Reopen it from Applications, Spotlight, or the Dock; no Terminal command is needed.
@@ -39,7 +37,7 @@ Jarvis opens on a short setup:
 
 ## Set the owner
 
-iMessage and Slack only answer one person: the owner. Set your number and Slack member ID under **Gateways → Owner** (or in the first-run setup). They're stored in `~/.jarvis-community/owner.json`; `JARVIS_OWNER_PHONE` / `JARVIS_OWNER_SLACK` override them. Agents and messages can't change this, and an empty field blocks that gateway.
+iMessage and Slack only answer one person: the owner. Set your number and Slack member ID under **Gateways → Owner** (or in the first-run setup). They're stored in `~/.jarvis/owner.json`; `JARVIS_OWNER_PHONE` / `JARVIS_OWNER_SLACK` override them. Agents and messages can't change this, and an empty field blocks that gateway.
 
 ## Unattended Mac mini
 
@@ -64,13 +62,13 @@ It checks auth, gateways, the startup service, power and auto-login, the databas
 
 ## Updates
 
-Jarvis updates itself from the checkout it was built from (`update.sourceDir`, `update.branch` in `config.json`). When you enable automatic updates, Jarvis checks every 6 hours. The `UPDATE` command also runs a check. Both fetch the configured branch from `origin` and merges it into the local `jarvis/local` branch, which also holds this Mac's own self-repair commits. That branch is what gets built and installed, so local fixes survive upstream updates. Nothing is ever pushed. If a local fix conflicts with upstream, the update stops and says so. A separate worker builds that exact commit in an isolated snapshot while Jarvis stays available; local branches and uncommitted work are preserved. The worker runs `npm ci`, type checks, regression tests, and packaging. Every package must load the build's actual dependency entrypoints and execute a SQLite query using its own Electron runtime before it can be installed. After active runs and replies finish, the worker swaps the app in `/Applications` and restarts. If the new build doesn't report healthy within 3 minutes, the previous app is put back and that commit isn't retried automatically. Settings → System → Updates shows progress and has a manual Install button. The app menu-bar icon has one too. An update already in progress stays pinned to its selected commit; a later check picks up newer commits.
+Jarvis updates itself from the checkout it was built from (`update.sourceDir`, `update.branch` in `config.json`). Every 6 hours, and on each `UPDATE` command, it fetches the configured branch from `origin` and merges it into the local `jarvis/local` branch, which also holds this Mac's own self-repair commits. That branch is what gets built and installed, so local fixes survive upstream updates. Nothing is ever pushed. If a local fix conflicts with upstream, the update stops and says so. A separate worker builds that exact commit in an isolated snapshot while Jarvis stays available; local branches and uncommitted work are preserved. The worker runs `npm ci`, type checks, regression tests, and packaging. Every package must load the build's actual dependency entrypoints and execute a SQLite query using its own Electron runtime before it can be installed. After active runs and replies finish, the worker swaps the app in `/Applications` and restarts. If the new build doesn't report healthy within 3 minutes, the previous app is put back and that commit isn't retried automatically. Settings → System → Updates shows progress and has a manual Install button. The app menu-bar icon has one too. An update already in progress stays pinned to its selected commit; a later check picks up newer commits.
 
-Updates are signed with a self-signed certificate that Jarvis creates once in its own keychain (`~/.jarvis-community/signing`). Every build has the same signing identity, so macOS keeps Desktop, Downloads and Full Disk Access grants across updates. You grant them once more after the first update that uses the certificate. To use your own certificate instead, set `"update": { "signingIdentity": "<its name>" }`.
+Updates are signed with a self-signed certificate that Jarvis creates once in its own keychain (`~/.jarvis/signing`). Every build has the same signing identity, so macOS keeps Desktop, Downloads and Full Disk Access grants across updates. You grant them once more after the first update that uses the certificate. To use your own certificate instead, set `"update": { "signingIdentity": "<its name>" }`.
 
 The first install with the updater still has to be done by hand (`npm run dist`).
 
-`npm run dist` also requires type checks, regression tests, and the packaged runtime check to pass. To check an existing build, run `npm run verify-package -- "/path/to/Jarvis Community.app"`.
+`npm run dist` also requires type checks, regression tests, and the packaged runtime check to pass. To check an existing build, run `npm run verify-package -- "/path/to/Mac Mini Jarvis.app"`.
 
 ## Moving over from Hermes
 
@@ -82,9 +80,9 @@ Connect the Granola MCP server under Integrations and Jarvis archives your meeti
 
 ## Gateways
 
-**iMessage via BlueBubbles.** Jarvis registers a webhook (`127.0.0.1:8646/bluebubbles-webhook`) with your BlueBubbles server using `BLUEBUBBLES_SERVER_URL` and `BLUEBUBBLES_PASSWORD`, then replies through the BlueBubbles API. Inbound access is pinned to the owner's phone number from `~/.jarvis-community/owner.json` (see below). Unauthorized identities, malformed number lookalikes and group chats are dropped before command handling or AI processing, for both webhook/catch-up and Messages.app backends. Webhooks also require the BlueBubbles shared secret. Profile contacts and legacy allowlists cannot widen this gate. Reading Messages.app directly is available as a fallback.
+**iMessage via BlueBubbles.** Jarvis registers a webhook (`127.0.0.1:8646/bluebubbles-webhook`) with your BlueBubbles server using `BLUEBUBBLES_SERVER_URL` and `BLUEBUBBLES_PASSWORD`, then replies through the BlueBubbles API. Inbound access is pinned to the owner's phone number from `~/.jarvis/owner.json` (see below). Unauthorized identities, malformed number lookalikes and group chats are dropped before command handling or AI processing, for both webhook/catch-up and Messages.app backends. Webhooks also require the BlueBubbles shared secret. Profile contacts and legacy allowlists cannot widen this gate. Reading Messages.app directly is available as a fallback.
 
-**Slack** uses Socket Mode with `SLACK_BOT_TOKEN` and `SLACK_APP_TOKEN`, and only accepts the owner's Slack member ID from `~/.jarvis-community/owner.json` before command handling or AI processing. Bots and other users are blocked.
+**Slack** uses Socket Mode with `SLACK_BOT_TOKEN` and `SLACK_APP_TOKEN`, and only accepts the owner's Slack member ID from `~/.jarvis/owner.json` before command handling or AI processing. Bots and other users are blocked.
 
 Commands work on iMessage, Slack and the app's chat. They run directly, with no model call. The bare words count in capitals (NEW and STOP also as a phone autocapitalizes them, "New" and "Stop"), so a lowercase "stop" or "new" in a message goes to the agent like any other text:
 
@@ -129,7 +127,7 @@ The reconciler reads a stable, paged event window, including follow-ups on older
 
 Tools use local sparse vectors, independently of personal memory's keyword lookup. Each vocabulary term becomes a numeric dimension. Operation names and aliases carry weight 4, descriptions weight 2, and categories/argument names weight 0.5. Inverse document frequency favors distinctive terms; cosine similarity ranks matches, with a bonus for an exact operation name. No embedding service, model download or vector database is required.
 
-`harness_ops {query: "remind me tomorrow"}` returns matching input schemas in one call. The same registry is materialized in `~/.jarvis-community/tools/<category>/<operation>.md` with an index, so native file search works too. Discovery is filtered by profile and background-run permissions. `harness_call` executes the selected operation; large results are paged from cached output with a resultId, without repeating side effects.
+`harness_ops {query: "remind me tomorrow"}` returns matching input schemas in one call. The same registry is materialized in `~/.jarvis/tools/<category>/<operation>.md` with an index, so native file search works too. Discovery is filtered by profile and background-run permissions. `harness_call` executes the selected operation; large results are paged from cached output with a resultId, without repeating side effects.
 
 Normal owner commands run through the provider CLI's execution tools. Jarvis also exposes real persistent PTY shells through `terminal_open/send/read/list/close`, for interactive commands, SSH, servers and long builds. These shells survive individual runs, close when Jarvis quits, and inherit the app's macOS permissions. Harness terminal commands pass the Bash safeguards. Claude's native tools pass PreToolUse; Codex's native execution follows its configured sandbox policy rather than Jarvis's custom Bash rules.
 
@@ -150,7 +148,7 @@ Normal owner commands run through the provider CLI's execution tools. Jarvis als
 - **Proactive Curation:** Weekly curation automatically identifies at-risk and degraded skills, prioritizing them for patching, refinement, or deduplication.
 - **Fault ledger:** Crashes, unhandled rejections, failed startup steps, failed background loops and errors inside harness operations are recorded once per fingerprint (ids, numbers and line positions are ignored). Each fault is classed `code`, `env` or `unknown`. A code fault needs a fix on its first crash, or when it repeats within 24 hours. Unknown errors become investigation candidates after three occurrences within that window; environment failures remain excluded. Reflection and curation report harness defects with `harness_report_defect`. `faults_list` and `npm run doctor` show them; `faults_set_status` marks one ignored or reopens it.
 - **Self-improvement memory:** `memories/self-improvement/` is separate from personal memory. `harness/` (owner only, shared by every profile) holds `LESSONS.md` about Jarvis's own behaviour and a `faults/<fingerprint>.md` page for each fault that was reported or changed status. `skills/` (per profile) holds `LESSONS.md` recording why skills changed. Reflection and curation read and append to these with `improvement_list`, `improvement_read` and `improvement_note`. Lessons are dated and capped at 8,000 characters, newest kept.
-- **Self-repair (recursive self-improvement):** Settings → RSI customization controls autonomous harness improvement. The triggering review records implementation size, reason, affected files/components, estimated minutes, validation method and priority. Local fixes, one-off breakage and routine skill/harness reviews use **Claude Sonnet 5.5**; broader features, migrations and cross-component jobs use **GPT 6.1 Sol**. Both models, efforts and scope thresholds are editable. Confirmed code defects qualify immediately; recurring unknown failures qualify after three occurrences. Queue selection accounts for impact, recurrence and age across the entire ledger, and waits for subscription capacity without blocking other jobs. RSI has normal native tools, research, subagents and configured MCP connections and may improve any harness file or dependency. Jobs use short-lived processes, structured provider results, and persistent workspaces/checkpoints: continuation preserves edits and progress, failed small implementations can escalate, and interrupted verified commits resume shipping. Every job runs in its own git worktree with private dependency copies, so your checkout is never edited. Validation follows the change: regression, standard checks, measured benchmark or repeatable browser workflow, followed by typecheck, tests and build. The harness commits to the local `jarvis/local` branch automatically (never pushed); updater installation follows current tasks. Settings control slice duration, retries, proactive review frequency, daily implementation slices and custom instructions. Discovery does not consume implementation slots; zero daily/attempt limits means unlimited. Installed-commit statistics track run timing, tool errors, corrections, retrieval and builds; reviews can query them with `rsi_statistics`. Shipped branch cleanup and rollback reverts retry durably. Recurring installed faults reopen. Enable self-repair in Settings to use it in a packaged build. In development, also set `JARVIS_SELF_REPAIR=1`.
+- **Self-repair (recursive self-improvement):** Settings → RSI customization controls autonomous harness improvement. The triggering review records implementation size, reason, affected files/components, estimated minutes, validation method and priority. Local fixes, one-off breakage and routine skill/harness reviews use **Claude Sonnet 5.5**; broader features, migrations and cross-component jobs use **GPT 6.1 Sol**. Both models, efforts and scope thresholds are editable. Confirmed code defects qualify immediately; recurring unknown failures qualify after three occurrences. Queue selection accounts for impact, recurrence and age across the entire ledger, and waits for subscription capacity without blocking other jobs. RSI has normal native tools, research, subagents and configured MCP connections and may improve any harness file or dependency. Jobs use short-lived processes, structured provider results, and persistent workspaces/checkpoints: continuation preserves edits and progress, failed small implementations can escalate, and interrupted verified commits resume shipping. Every job runs in its own git worktree with private dependency copies, so your checkout is never edited. Validation follows the change: regression, standard checks, measured benchmark or repeatable browser workflow, followed by typecheck, tests and build. The harness commits to the local `jarvis/local` branch automatically (never pushed); updater installation follows current tasks. Settings control slice duration, retries, proactive review frequency, daily implementation slices and custom instructions. Discovery does not consume implementation slots; zero daily/attempt limits means unlimited. Installed-commit statistics track run timing, tool errors, corrections, retrieval and builds; reviews can query them with `rsi_statistics`. Shipped branch cleanup and rollback reverts retry durably. Recurring installed faults reopen. Packaged builds enable RSI; `JARVIS_SELF_REPAIR=1` enables it in development.
 
 
 ## Default schedules (in your configured timezone)
@@ -167,7 +165,7 @@ Every agent gets two tools: `harness_ops` to list operations and `harness_call` 
 
 ## Where things live
 
-`~/.jarvis-community/` holds these files. All of them are plain files you can edit.
+`~/.jarvis/` holds these files. All of them are plain files you can edit.
 
 | File | What |
 |---|---|
@@ -180,7 +178,7 @@ Every agent gets two tools: `harness_ops` to list operations and `harness_call` 
 | `data/harness.db` | runs, events, transcripts (FTS), audit log |
 | `backups/` | pre-import snapshots and nightly memory backups |
 
-Logs are in `~/Library/Logs/Jarvis Community/`.
+Logs are in `~/Library/Logs/Mac Mini Jarvis/`.
 
 ## Development
 
@@ -192,4 +190,4 @@ JARVIS_HOME=/tmp/jarvis npm run dev   # isolated data folder
 
 ## License
 
-[MIT](LICENSE)
+MIT

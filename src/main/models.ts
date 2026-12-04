@@ -111,7 +111,7 @@ async function codexModels(): Promise<ModelOption[]> {
   if (!bin) throw new Error('Codex CLI not installed')
   const rpc = new CodexRpc(bin, agentEnv(), homedir())
   try {
-    await withTimeout(rpc.request('initialize', { clientInfo: { name: 'mac_mini_jarvis', title: 'Jarvis Community', version: '0.1.0' } }), 'Codex start')
+    await withTimeout(rpc.request('initialize', { clientInfo: { name: 'mac_mini_jarvis', title: 'Mac Mini Jarvis', version: '0.1.0' } }), 'Codex start')
     rpc.notify('initialized', {})
     const out: CodexModel[] = []
     let cursor: string | null | undefined

@@ -149,7 +149,7 @@ export const codexProvider: Provider = {
     }
     opts.signal.addEventListener('abort', onAbort, { once: true })
     try {
-      await rpc.request('initialize', { clientInfo: { name: 'mac_mini_jarvis', title: 'Jarvis Community', version: '0.1.0' } })
+      await rpc.request('initialize', { clientInfo: { name: 'mac_mini_jarvis', title: 'Mac Mini Jarvis', version: '0.1.0' } })
       rpc.notify('initialized', {})
       const auth = await rpc.request('account/read', { refreshToken: false })
       if (auth.account?.type !== 'chatgpt') throw new BillingViolation('Codex app-server requires a ChatGPT subscription login')

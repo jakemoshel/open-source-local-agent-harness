@@ -432,7 +432,7 @@ export function createIMessage(onChange: () => void): Gateway {
       db = new Database(CHAT_DB, { readonly: true, fileMustExist: true })
     } catch (err) {
       db = null
-      throw new Error(`Cannot read ${CHAT_DB}. Grant Jarvis Community Full Disk Access. (${(err as Error).message})`)
+      throw new Error(`Cannot read ${CHAT_DB}. Grant Mac Mini Jarvis Full Disk Access. (${(err as Error).message})`)
     }
     const max = (db.prepare('SELECT MAX(ROWID) m FROM message').get() as { m: number | null }).m ?? 0
     if (kvGet<number>('imessage:lastRowid') === null) kvSet('imessage:lastRowid', max)

@@ -13,7 +13,7 @@ import { allProfiles } from './profiles'
 const run = promisify(execFile)
 const UID = userInfo().uid
 const AGENTS_DIR = join(homedir(), 'Library/LaunchAgents')
-export const SELF_LABEL = 'com.jarviscommunity.app'
+export const SELF_LABEL = 'com.macminijarvis.app'
 
 function kindOf(label: string, program: string | null): ServiceInfo['kind'] {
   const s = `${label} ${program ?? ''}`.toLowerCase()
@@ -159,7 +159,7 @@ export function appBundlePath(): string {
 }
 
 export function scheduleSelfRestart(reason: string, actor: 'user' | 'agent' = 'agent'): { restarting: true } {
-  audit(actor, 'system', `Restarting Jarvis Community: ${reason}`)
+  audit(actor, 'system', `Restarting Mac Mini Jarvis: ${reason}`)
   setTimeout(() => {
     if (!app.isPackaged) {
       app.relaunch({ args: process.argv.slice(1).filter((a) => a !== '--hidden').concat('--hidden') })
@@ -232,11 +232,11 @@ export async function syncKeepAlive(): Promise<string> {
   <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
   <key>ProcessType</key><string>Interactive</string>
   <key>ThrottleInterval</key><integer>10</integer>
-  <key>StandardErrorPath</key><string>${xml(join(homedir(), 'Library/Logs/Jarvis Community/launchd.log'))}</string>
+  <key>StandardErrorPath</key><string>${xml(join(homedir(), 'Library/Logs/Mac Mini Jarvis/launchd.log'))}</string>
 </dict>
 </plist>
 `
-    mkdirSync(join(homedir(), 'Library/Logs/Jarvis Community'), { recursive: true })
+    mkdirSync(join(homedir(), 'Library/Logs/Mac Mini Jarvis'), { recursive: true })
     writeFileSync(path, plist)
     app.setLoginItemSettings({ openAtLogin: false })
     return 'Installed LaunchAgent: from next login, starts automatically and restarts after a crash'

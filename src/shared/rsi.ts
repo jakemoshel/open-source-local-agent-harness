@@ -7,7 +7,7 @@ export const rsiModelSchema = z.object({
   effort: z.enum(['minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']).default('medium')
 })
 export const rsiSettingsSchema = z.object({
-  enabled: z.boolean().default(false), maxPerDay: z.number().int().min(0).default(10),
+  enabled: z.boolean().default(true), maxPerDay: z.number().int().min(0).default(10),
   proactive: z.boolean().default(true), intervalHours: z.number().positive().default(1),
   small: rsiModelSchema.default(SMALL_MODEL), large: rsiModelSchema.default(LARGE_MODEL),
   smallMaxFiles: z.number().int().positive().default(3), smallMaxMinutes: z.number().positive().default(30),

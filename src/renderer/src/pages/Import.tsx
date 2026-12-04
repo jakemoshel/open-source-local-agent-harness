@@ -209,7 +209,7 @@ export function Import() {
               </div>
             ) : (
               <Button variant="primary" className="mt-2" loading={busy} onClick={async () => {
-                if (!confirm('Stop Hermes and switch iMessage, Slack and schedules to Jarvis Community?')) return
+                if (!confirm('Stop Hermes and switch iMessage, Slack and schedules to Mac Mini Jarvis?')) return
                 setBusy(true)
                 try {
                   setCutover(await call('hermes_cutover'))

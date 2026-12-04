@@ -93,7 +93,7 @@ export const claudeProvider: Provider = {
         hookSpecificOutput: {
           hookEventName: 'PreToolUse',
           permissionDecision: decision.allow ? 'allow' : 'deny',
-          permissionDecisionReason: decision.allow ? 'Allowed by Jarvis Community safeguards' : decision.message
+          permissionDecisionReason: decision.allow ? 'Allowed by Mac Mini Jarvis safeguards' : decision.message
         }
       }
     }

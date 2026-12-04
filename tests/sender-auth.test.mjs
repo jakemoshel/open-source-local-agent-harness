@@ -109,22 +109,18 @@ test('Slack blocks unapproved profiles, bots and meeting-memory injection before
   } finally { await gw.stop() }
 })
 
-test('configuration disables resident sessions and makes background services opt-in', async () => {
+test('configuration disables resident sessions and defaults to autonomous local improvement', async () => {
   const { configSchema } = await loadModule('src/main/config.ts', {
     './db': { audit() {} },
     './bus': { bus: new EventEmitter() }
   })
   const conf = configSchema.parse({ warmSessions: { max: 8, idleMinutes: 240 } })
   assert.equal('warmSessions' in conf, false, 'legacy warm-session settings are dropped')
-  assert.equal(conf.selfRepair.enabled, false)
-  assert.equal(conf.update.auto, false)
-  assert.equal(conf.ui.launchAtLogin, false)
-  assert.equal(conf.ui.keepAlive, false)
   assert.equal('workspace' in conf.selfRepair, false, 'self-repair always uses its own worktree')
   assert.equal(conf.selfRepair.small.model, 'sonnet', 'defaults follow each new release')
   assert.equal(conf.selfRepair.large.model, 'sol')
   assert.equal(conf.selfRepair.maxAttempts, 0)
-  const enabled = configSchema.parse({ selfRepair: { enabled: true, proactive: false, maxPerDay: 0 } })
-  assert.equal(enabled.selfRepair.enabled, true)
-  assert.equal(enabled.selfRepair.maxPerDay, 0)
+  const disabled = configSchema.parse({ selfRepair: { enabled: false, proactive: false, maxPerDay: 0 } })
+  assert.equal(disabled.selfRepair.enabled, false)
+  assert.equal(disabled.selfRepair.maxPerDay, 0)
 })

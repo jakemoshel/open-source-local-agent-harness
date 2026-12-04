@@ -1040,7 +1040,7 @@ export const ops = {
   }),
 
   services_list: op({
-    description: 'macOS LaunchAgents related to the harness (Hermes gateway, BlueBubbles, Jarvis Community). all=true lists every user agent.',
+    description: 'macOS LaunchAgents related to the harness (Hermes gateway, BlueBubbles, Mac Mini Jarvis). all=true lists every user agent.',
     agent: true,
     input: z.object({ all: z.boolean().optional() }),
     handler: ({ all }) => listServices(!!all)
@@ -1162,7 +1162,7 @@ export const ops = {
   }),
 
   harness_restart: op({
-    description: 'Restart Jarvis Community itself (reloads gateways, schedules and code). Active runs, including this one, are stopped; the gateway reconnects in a few seconds.',
+    description: 'Restart Mac Mini Jarvis itself (reloads gateways, schedules and code). Active runs, including this one, are stopped; the gateway reconnects in a few seconds.',
     agent: true,
     input: z.object({ reason: z.string().default('requested') }),
     handler: ({ reason }, ctx) => scheduleSelfRestart(reason, ctx.actor)
@@ -1181,14 +1181,14 @@ export const ops = {
   }),
 
   update_status: op({
-    description: 'Jarvis Community self-update status: installed commit, commits waiting on origin, and build progress.',
+    description: 'Mac Mini Jarvis self-update status: installed commit, commits waiting on origin, and build progress.',
     agent: true,
     input: none,
     handler: () => getUpdateStatus()
   }),
 
   update_check: op({
-    description: 'Fetch the source repo and report whether a newer Jarvis Community is available.',
+    description: 'Fetch the source repo and report whether a newer Mac Mini Jarvis is available.',
     agent: true,
     input: none,
     handler: () => checkForUpdates()

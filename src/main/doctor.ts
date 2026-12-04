@@ -42,7 +42,7 @@ const checks: { id: string; area: DoctorCheck['area']; run: () => Promise<Check>
     run: () => {
       if (!app.isPackaged) return ok('Development build', process.execPath)
       const path = appBundlePath()
-      if (path.includes('/AppTranslocation/')) return fail('Running from a translocated copy', path, 'Quit, drag Jarvis Community into /Applications, and open it from there. Updates and the startup service cannot work from here.')
+      if (path.includes('/AppTranslocation/')) return fail('Running from a translocated copy', path, 'Quit, drag Mac Mini Jarvis into /Applications, and open it from there. Updates and the startup service cannot work from here.')
       if (!path.startsWith('/Applications/')) return warn('Not installed in /Applications', path, 'Move the app into /Applications so updates and the startup service point at a stable path.')
       return ok('Installed', path)
     }
@@ -213,12 +213,12 @@ const checks: { id: string; area: DoctorCheck['area']; run: () => Promise<Check>
   {
     id: 'accessibility',
     area: 'system',
-    run: () => (permissionStatus().accessibility ? ok('Accessibility granted') : warn('No Accessibility access', 'Agents cannot click or type in other apps (System Events UI scripting).', 'System Settings → Privacy & Security → Accessibility → enable Jarvis Community.'))
+    run: () => (permissionStatus().accessibility ? ok('Accessibility granted') : warn('No Accessibility access', 'Agents cannot click or type in other apps (System Events UI scripting).', 'System Settings → Privacy & Security → Accessibility → enable Mac Mini Jarvis.'))
   },
   {
     id: 'screen-recording',
     area: 'system',
-    run: () => (permissionStatus().screenRecording ? ok('Screen Recording granted') : warn('No Screen Recording access', 'Agents cannot take screenshots to see what is on screen.', 'System Settings → Privacy & Security → Screen & System Audio Recording → enable Jarvis Community.'))
+    run: () => (permissionStatus().screenRecording ? ok('Screen Recording granted') : warn('No Screen Recording access', 'Agents cannot take screenshots to see what is on screen.', 'System Settings → Privacy & Security → Screen & System Audio Recording → enable Mac Mini Jarvis.'))
   },
   {
     id: 'schedules',

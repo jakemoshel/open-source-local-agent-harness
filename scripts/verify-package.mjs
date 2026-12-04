@@ -16,5 +16,5 @@ export default async function afterPack(context) {
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  verifyPackage(resolve(process.argv[2] || 'dist/mac-arm64/Jarvis Community.app'))
+  verifyPackage(resolve(process.argv[2] || 'dist/mac-arm64/Mac Mini Jarvis.app'))
 }

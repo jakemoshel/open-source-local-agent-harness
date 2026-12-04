@@ -28,7 +28,7 @@ const ONLY = flag('only', null)
 const HERMES_CMD = flag('hermes-cmd', process.env.HERMES_BENCH_CMD ?? 'hermes -z {prompt}')
 const JARVIS_OPTS = { provider: flag('provider'), model: flag('model'), effort: flag('effort') }
 
-const HOME = process.env.JARVIS_HOME ?? join(homedir(), '.jarvis-community')
+const HOME = process.env.JARVIS_HOME ?? join(homedir(), '.jarvis')
 const direct = join(HOME, 'control.sock')
 const SOCKET = Buffer.byteLength(direct) < 100 ? direct : join(tmpdir(), `jarvis-${createHash('sha1').update(HOME).digest('hex').slice(0, 10)}.sock`)
 

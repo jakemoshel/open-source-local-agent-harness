@@ -170,7 +170,7 @@ function updateTray(): void {
     Menu.buildFromTemplate([
       { label: n ? `${n} run${n === 1 ? '' : 's'} active` : 'Idle', enabled: false },
       { type: 'separator' },
-      { label: 'Open Jarvis Community', click: () => showWindow() },
+      { label: 'Open Mac Mini Jarvis', click: () => showWindow() },
       { label: 'New run…', click: () => showWindow('/runs?new=1') },
       { label: 'Open harness folder', click: () => void shell.openPath(paths.home) },
       { type: 'separator' },
@@ -244,7 +244,7 @@ app.whenReady().then(() => {
   Menu.setApplicationMenu(Menu.buildFromTemplate([
     { label: app.name, submenu: [
       { role: 'about' }, { type: 'separator' },
-      { label: 'Open Jarvis Community', accelerator: 'CommandOrControl+O', click: () => showWindow() },
+      { label: 'Open Mac Mini Jarvis', accelerator: 'CommandOrControl+O', click: () => showWindow() },
       { type: 'separator' }, { role: 'quit' }
     ] },
     { role: 'editMenu' }, { role: 'viewMenu' }, { role: 'windowMenu' }
@@ -321,7 +321,7 @@ app.whenReady().then(() => {
   const icon = existsSync(trayIconPath) ? nativeImage.createFromBuffer(readFileSync(trayIconPath), { scaleFactor: 2 }) : nativeImage.createEmpty()
   icon.setTemplateImage(true)
   tray = new Tray(icon)
-  tray.setToolTip('Jarvis Community')
+  tray.setToolTip('Mac Mini Jarvis')
   updateTray()
 
   nativeTheme.themeSource = cfg().ui.theme
