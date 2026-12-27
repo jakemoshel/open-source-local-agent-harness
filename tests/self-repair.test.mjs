@@ -1,17 +1,14 @@
+process.env.JARVIS_OWNER_PHONE ??= '+15551234567'
+process.env.JARVIS_OWNER_SLACK ??= 'U0123ABCD'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import { execFileSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { loadModule } from './load-module.mjs'
 
-/** Self-repair commits land here; origin is never written. */
-const LOCAL = 'jarvis/local'
-/** A held ref lock makes every update of the local branch fail, like a push the remote refused. */
-const lockLocal = (r) => { mkdirSync(join(r.src, '.git', 'refs', 'heads', 'jarvis'), { recursive: true }); writeFileSync(join(r.src, '.git', 'refs', 'heads', 'jarvis', 'local.lock'), '') }
-const unlockLocal = (r) => rmSync(join(r.src, '.git', 'refs', 'heads', 'jarvis', 'local.lock'), { force: true })
 const git = (cwd, ...args) => execFileSync('git', args, { cwd, encoding: 'utf8', env: { ...process.env, GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@t', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@t' } }).trim()
 
 /** A bare "origin" and a checkout of it holding a tiny harness: add() is buggy, and its test suite passes. */
@@ -43,7 +40,7 @@ async function harness(r, agent, settings = {}) {
   process.env.JARVIS_SELF_REPAIR = '1'
   const bus = new EventEmitter(), kv = new Map(), audits = [], lessons = [], sent = [], starts = []
   const faults = new Map()
-  const config = { update: { branch: 'main' }, defaultProvider: 'claude', selfRepair: { enabled: true, maxPerDay: 3, proactive: false, ...settings }, notifications: { imessageTarget: '+15555550125' } }
+  const config = { update: { branch: 'main' }, defaultProvider: 'claude', selfRepair: { enabled: true, maxPerDay: 3, workspace: 'worktree', proactive: false, ...settings }, notifications: { imessageTarget: '+15551234567' } }
   const api = await loadModule('src/main/self-repair.ts', {
     electron: { app: { isPackaged: false } },
     './db': { audit: (...a) => audits.push(a), kvGet: (k) => structuredClone(kv.get(k) ?? null), kvSet: (k, v) => kv.set(k, structuredClone(v)) },
@@ -62,7 +59,6 @@ async function harness(r, agent, settings = {}) {
     },
     './improvement': { noteLesson: (_a, title, text) => lessons.push(`${title}: ${text}`), readImprovement: () => lessons.join('\n') },
     './paths': { paths: { home: r.root } },
-    './profile-context': { OWNER_ID: 'owner', withProfile: (_id, fn) => fn() },
     './runs': {
       providerAvailableAt: provider => config.unavailable?.[provider] ?? 0,
       startRun: (input) => { starts.push(input); return { id: `run-${starts.length}` } },
@@ -81,13 +77,11 @@ async function harness(r, agent, settings = {}) {
   return { api, bus, kv, audits, lessons, sent, starts, faults, fault, settle, config }
 }
 
-const later = async (h, ms) => { const now = Date.now; try { Date.now = () => now() + ms; h.api.sweepFaults(); await h.settle() } finally { Date.now = now } }
 const write = (cwd, files) => { for (const [path, text] of Object.entries(files)) { mkdirSync(dirname(join(cwd, path)), { recursive: true }); writeFileSync(join(cwd, path), text) } }
 
-test('a due fault is repaired in a worktree, verified and committed to the local branch without pushing', async () => {
+test('a due fault is repaired in a worktree, verified, committed and pushed to origin/main', async () => {
   const r = repos()
   try {
-    const upstream = git(r.src, 'ls-remote', r.origin, 'refs/heads/main')
     const h = await harness(r, (input, id) => { write(input.cwd, fix); return { id, status: 'succeeded', result: 'Done.\nFix add() to sum its arguments' } })
     h.fault()
     h.api.sweepFaults()
@@ -96,19 +90,16 @@ test('a due fault is repaired in a worktree, verified and committed to the local
     assert.equal(f.status, 'shipped', f.note)
     assert.equal(h.starts[0].kind, 'repair')
     assert.equal(h.starts[0].provider, 'claude')
-    assert.equal(git(r.src, 'rev-parse', LOCAL), f.commit)
-    assert.equal(git(r.src, 'ls-remote', r.origin, 'refs/heads/main'), upstream, 'origin is never written')
-    assert.equal(git(r.src, 'ls-remote', r.origin, 'refs/heads/jarvis/*'), '', 'no branches are published')
+    assert.equal(git(r.src, 'ls-remote', r.origin, 'refs/heads/main').split('\t')[0], f.commit)
     assert.match(git(r.src, 'log', '-1', '--format=%s', f.commit, '--'), /^Self-repair: Fix add\(\) to sum its arguments$/)
-    assert.equal(git(r.src, 'branch', '--list', 'jarvis/repair-*'), '', 'merged repair branches are cleaned')
+    assert.equal(git(r.src, 'ls-remote', r.origin, 'refs/heads/jarvis/repair-*'), '', 'merged remote branches are cleaned')
     assert.equal(git(r.src, 'worktree', 'list').split('\n').length, 1, 'worktrees are removed')
-    assert.equal(git(r.src, 'branch', '--show-current'), 'main', "the owner's checkout is untouched")
     assert.match(h.lessons.join('\n'), /Shipped: Fix add/)
     assert.match(h.sent[0][2], /fixed itself/)
   } finally { r.done() }
 })
 
-test('changes that do not prove the fix are never shipped', async () => {
+test('changes that do not prove the fix are never pushed', async () => {
   const cases = {
     'nested regression never passes': { ...fix, 'tests/nested/failure.test.mjs': "import test from 'node:test'\nimport assert from 'node:assert/strict'\ntest('fails forever', () => assert.fail('broken'))\n" },
     'no regression test': { 'math.mjs': fix['math.mjs'] },
@@ -119,7 +110,7 @@ test('changes that do not prove the fix are never shipped', async () => {
   for (const [name, files] of Object.entries(cases)) {
     const r = repos()
     try {
-      const before = git(r.src, 'rev-parse', 'main')
+      const before = git(r.src, 'ls-remote', r.origin, 'refs/heads/main')
       const h = await harness(r, (input, id) => { write(input.cwd, files); return { id, status: 'succeeded', result: 'Fix it' } })
       h.fault()
       h.api.sweepFaults()
@@ -128,7 +119,7 @@ test('changes that do not prove the fix are never shipped', async () => {
       assert.equal(f.status, 'open', `${name}: ${f.note}`)
       assert.equal(f.attempts, 1, name)
       assert.ok(f.nextAttemptAt > Date.now(), name)
-      assert.equal(git(r.src, 'rev-parse', LOCAL), before, `${name} must not ship`)
+      assert.equal(git(r.src, 'ls-remote', r.origin, 'refs/heads/main'), before, `${name} must not push`)
       assert.match(h.lessons.join('\n'), /Not shipped/, name)
     } finally { r.done() }
   }
@@ -157,7 +148,7 @@ test('NOT_A_BUG is ignored, outages do not use up attempts, and the third failur
   } finally { r.done() }
 })
 
-test('a shipped fix the updater rolled back is reverted locally and its fault reopened; foreign commits are left alone', async () => {
+test('a shipped fix the updater rolled back is reverted on origin and its fault reopened; foreign commits are left alone', async () => {
   const r = repos()
   try {
     const h = await harness(r, (input, id) => { write(input.cwd, fix); return { id, status: 'succeeded', result: 'Fix add' } })
@@ -170,7 +161,8 @@ test('a shipped fix the updater rolled back is reverted locally and its fault re
     assert.equal(f.status, 'open')
     assert.equal(f.commit, null)
     assert.match(f.note, /rolled back by the updater and reverted/)
-    const tip = git(r.src, 'rev-parse', LOCAL)
+    const tip = git(r.src, 'ls-remote', r.origin, 'refs/heads/main').split('\t')[0]
+    git(r.src, 'fetch', '--quiet', 'origin')
     assert.match(git(r.src, 'log', '-1', '--format=%s', tip, '--'), /^Revert "Self-repair: Fix add"/)
     assert.equal(git(r.src, 'show', `${tip}:math.mjs`), 'export const add = (a, b) => a - b')
 
@@ -178,7 +170,7 @@ test('a shipped fix the updater rolled back is reverted locally and its fault re
     h.kv.set('update:failedCommit', 'f'.repeat(40))
     h.api.sweepFaults(); await h.settle()
     assert.equal(h.kv.get('self-repair:reverted'), 'f'.repeat(40))
-    assert.equal(git(r.src, 'rev-parse', LOCAL), tip)
+    assert.equal(git(r.src, 'ls-remote', r.origin, 'refs/heads/main').split('\t')[0], tip)
   } finally { r.done() }
 })
 
@@ -240,7 +232,33 @@ test('discovery edits cannot ship or consume the implementation budget, and disa
   } finally { r.done() }
 })
 
-for (const state of ['dirty', 'feature branch', 'unpublished commit']) test(`self-repair never touches the owner's checkout when it has ${state}`, async () => {
+test('desktop mode edits the real checkout on a repair branch, pushes it and fast-forwards desktop main', async () => {
+  const r = repos()
+  try {
+    let proposal
+    const h = await harness(r, (input, id) => {
+      assert.equal(input.cwd, r.src)
+      proposal = git(input.cwd, 'branch', '--show-current')
+      assert.match(proposal, /^jarvis\/repair-fp1-/)
+      write(input.cwd, fix)
+      return { id, status: 'succeeded', result: 'Fix desktop addition' }
+    }, { workspace: 'checkout' })
+    h.fault(); h.api.sweepFaults(); await h.settle()
+    const f = h.faults.get('fp1')
+    assert.equal(f.status, 'shipped', f.note)
+    assert.equal(git(r.src, 'branch', '--show-current'), 'main')
+    assert.equal(git(r.src, 'rev-parse', 'HEAD'), f.commit)
+    assert.equal(git(r.src, 'ls-remote', r.origin, `refs/heads/${proposal}`), '', 'shipped remote branch is deleted')
+    assert.equal(git(r.src, 'branch', '--list', proposal), '', 'merged local branch is deleted')
+    assert.deepEqual(h.kv.get('self-repair:cleanup'), [])
+    assert.equal(git(r.src, 'status', '--porcelain'), '')
+    assert.equal(readFileSync(join(r.src, 'math.mjs'), 'utf8'), fix['math.mjs'])
+    assert.ok(h.sent.some(s => s[2].includes('editing its desktop source')))
+    assert.ok(h.sent.some(s => s[2].includes('fixed itself')))
+  } finally { r.done() }
+})
+
+for (const state of ['dirty', 'feature branch', 'unpublished commit']) test(`desktop mode falls back to a worktree when the checkout has ${state}`, async () => {
   const r = repos()
   try {
     if (state === 'dirty') writeFileSync(join(r.src, 'my-work.txt'), 'keep this')
@@ -250,35 +268,75 @@ for (const state of ['dirty', 'feature branch', 'unpublished commit']) test(`sel
     const h = await harness(r, (input, id) => {
       assert.notEqual(input.cwd, r.src)
       write(input.cwd, fix)
-      return { id, status: 'succeeded', result: 'Fix in worktree' }
-    })
+      return { id, status: 'succeeded', result: 'Fix in fallback worktree' }
+    }, { workspace: 'checkout' })
     h.fault(); h.api.sweepFaults(); await h.settle()
+    assert.equal(h.starts.length, 1)
+    assert.equal(h.faults.get('fp1').attempts, 1)
     assert.equal(h.faults.get('fp1').status, 'shipped', h.faults.get('fp1').note)
+    assert.equal(h.kv.get('self-repair:started').length, 1)
     assert.equal(git(r.src, 'status', '--porcelain'), before)
     assert.equal(git(r.src, 'rev-parse', 'HEAD'), head)
     assert.equal(git(r.src, 'branch', '--show-current'), branch)
-    assert.equal(git(r.src, 'rev-parse', LOCAL), h.faults.get('fp1').commit)
+    assert.equal(git(r.src, 'ls-remote', r.origin, 'refs/heads/main').split('\t')[0], h.faults.get('fp1').commit)
+  } finally { r.done() }
+})
+
+test('a rejected desktop repair preserves staged edits and its branch without changing origin', async () => {
+  const r = repos()
+  try {
+    const before = git(r.src, 'ls-remote', r.origin, 'refs/heads/main')
+    const h = await harness(r, (input, id) => {
+      write(input.cwd, { 'math.mjs': fix['math.mjs'] })
+      return { id, status: 'succeeded', result: 'Fix without a test' }
+    }, { workspace: 'checkout' })
+    h.fault(); h.api.sweepFaults(); await h.settle()
+    assert.equal(h.faults.get('fp1').status, 'open')
+    assert.match(h.faults.get('fp1').note, /No regression test/)
+    assert.match(git(r.src, 'branch', '--show-current'), /^jarvis\/repair-/)
+    assert.match(git(r.src, 'status', '--porcelain'), /math.mjs/)
+    assert.equal(readFileSync(join(r.src, 'math.mjs'), 'utf8'), fix['math.mjs'])
+    assert.equal(git(r.src, 'ls-remote', r.origin, 'refs/heads/main'), before)
+    assert.ok(h.kv.get('rsi:job:fp1'), 'workspace checkpoint is preserved')
+  } finally { r.done() }
+})
+
+test('desktop shipping rebases and verifies when origin moves, then includes both changes in desktop main', async () => {
+  const r = repos()
+  try {
+    const other = join(r.root, 'other')
+    git(r.root, 'clone', '--quiet', r.origin, other)
+    const h = await harness(r, (input, id) => {
+      write(input.cwd, fix)
+      writeFileSync(join(other, 'remote.txt'), 'concurrent change')
+      git(other, 'add', '-A'); git(other, 'commit', '-m', 'remote change'); git(other, 'push', 'origin', 'main')
+      return { id, status: 'succeeded', result: 'Fix addition after concurrent change' }
+    }, { workspace: 'checkout' })
+    h.fault(); h.api.sweepFaults(); await h.settle()
+    const f = h.faults.get('fp1')
+    assert.equal(f.status, 'shipped', f.note)
+    assert.equal(git(r.src, 'branch', '--show-current'), 'main')
+    assert.equal(readFileSync(join(r.src, 'remote.txt'), 'utf8'), 'concurrent change')
+    assert.equal(git(r.src, 'rev-parse', 'HEAD'), f.commit)
+    assert.equal(git(r.src, 'ls-remote', r.origin, 'refs/heads/jarvis/*'), '', 'original and rebased proposal refs are both cleaned')
   } finally { r.done() }
 })
 
 test('cleanup failures retain a durable retry without changing a shipped fault back to failed', async () => {
   const r = repos()
   try {
-    const h = await harness(r, (input, id) => { write(input.cwd, fix); return { id, status: 'succeeded', result: 'Fix addition' } })
+    const hook = join(r.origin, 'hooks', 'pre-receive')
+    writeFileSync(hook, '#!/bin/sh\nwhile read old new ref; do\n case "$new" in 0000000000000000000000000000000000000000) exit 1;; esac\ndone\n', { mode: 0o755 })
+    const h = await harness(r, (input, id) => { write(input.cwd, fix); return { id, status: 'succeeded', result: 'Fix addition' } }, { workspace: 'checkout' })
     h.fault(); h.api.sweepFaults(); await h.settle()
-    const commit = h.faults.get('fp1').commit
-    assert.equal(h.faults.get('fp1').status, 'shipped', h.faults.get('fp1').note)
-    // A shipped repair branch whose deletion fails (its ref is locked) stays queued for a retry.
-    git(r.src, 'branch', 'jarvis/repair-held', commit)
-    const lock = join(r.src, '.git', 'refs', 'heads', 'jarvis', 'repair-held.lock')
-    writeFileSync(lock, '')
-    h.kv.set('self-repair:cleanup', [{ proposal: 'jarvis/repair-held', commit }])
-    await later(h, 61_000)
+    assert.equal(h.faults.get('fp1').status, 'shipped')
     assert.equal(h.kv.get('self-repair:cleanup').length, 1)
-    rmSync(lock)
-    await later(h, 200_000)
+    assert.equal(git(r.src, 'branch', '--show-current'), 'main')
+    rmSync(hook)
+    const now = Date.now
+    try { Date.now = () => now() + 61_000; h.api.sweepFaults(); await h.settle() } finally { Date.now = now }
     assert.deepEqual(h.kv.get('self-repair:cleanup'), [])
-    assert.equal(git(r.src, 'branch', '--list', 'jarvis/repair-*'), '')
+    assert.equal(git(r.src, 'ls-remote', r.origin, 'refs/heads/jarvis/*'), '')
     assert.equal(h.faults.get('fp1').status, 'shipped')
   } finally { r.done() }
 })
@@ -287,14 +345,12 @@ test('a repair branch another writer advances is preserved during cleanup', asyn
   const r = repos()
   try {
     const base = git(r.src, 'rev-parse', 'HEAD')
-    const h = await harness(r, (input, id) => { write(input.cwd, fix); return { id, status: 'succeeded', result: 'Fix addition' } })
+    writeFileSync(join(r.origin, 'hooks', 'post-receive'), `#!/bin/sh\nwhile read old new ref; do\n if [ "$ref" = refs/heads/main ]; then\n  for proposal in $(git for-each-ref --format='%(refname)' refs/heads/jarvis/); do git update-ref "$proposal" ${base}; done\n fi\ndone\n`, { mode: 0o755 })
+    const h = await harness(r, (input, id) => { write(input.cwd, fix); return { id, status: 'succeeded', result: 'Fix addition' } }, { workspace: 'checkout' })
     h.fault(); h.api.sweepFaults(); await h.settle()
-    // Someone else's branch with a recorded cleanup whose tip no longer matches.
-    git(r.src, 'branch', 'jarvis/repair-other', base)
-    h.kv.set('self-repair:cleanup', [{ proposal: 'jarvis/repair-other', commit: h.faults.get('fp1').commit }])
-    await later(h, 61_000)
-    assert.equal(git(r.src, 'rev-parse', 'jarvis/repair-other'), base)
-    assert.deepEqual(h.kv.get('self-repair:cleanup'), [])
+    assert.equal(h.faults.get('fp1').status, 'shipped')
+    assert.match(git(r.src, 'ls-remote', r.origin, 'refs/heads/jarvis/*'), new RegExp(base))
+    assert.ok(h.audits.some(a => a[2].includes('another writer')))
   } finally { r.done() }
 })
 
@@ -331,19 +387,21 @@ test('RSI can improve formerly protected harness files and package metadata', as
   } finally { r.done() }
 })
 
-test('a transient revert failure retries without marking the rollback handled', async () => {
+test('a transient revert push failure retries without marking the rollback handled', async () => {
   const r = repos()
   try {
     const h = await harness(r, (input, id) => { write(input.cwd, fix); return { id, status: 'succeeded', result: 'Fix addition' } })
     h.fault(); h.api.sweepFaults(); await h.settle()
     const shipped = h.faults.get('fp1').commit
-    lockLocal(r)
+    const hook = join(r.origin, 'hooks', 'pre-receive')
+    writeFileSync(hook, '#!/bin/sh\nexit 1\n', { mode: 0o755 })
     h.kv.set('update:failedCommit', shipped)
     h.api.sweepFaults(); await h.settle()
     assert.notEqual(h.kv.get('self-repair:reverted'), shipped)
     assert.equal(h.faults.get('fp1').status, 'shipped')
-    unlockLocal(r)
-    await later(h, 61_000)
+    rmSync(hook)
+    const now = Date.now
+    try { Date.now = () => now() + 61_000; h.api.sweepFaults(); await h.settle() } finally { Date.now = now }
     assert.equal(h.kv.get('self-repair:reverted'), shipped)
     assert.equal(h.faults.get('fp1').status, 'open')
   } finally { r.done() }
@@ -493,26 +551,30 @@ test('a missing module on the baseline is not an observed failing assertion', as
   } finally { r.done() }
 })
 
-test('an interrupted verified commit resumes shipping without repeating implementation', async () => {
+test('an interrupted verified push resumes the rebased commit without repeating implementation', async () => {
   const r = repos()
   try {
+    const other = join(r.root, 'concurrent'); git(r.root, 'clone', '--quiet', r.origin, other)
+    const hook = join(r.origin, 'hooks', 'pre-receive')
     const h = await harness(r, (input, id) => {
       write(input.cwd, fix)
-      lockLocal(r)
-      return { id, status: 'succeeded', result: structured('Fix durable ship') }
+      writeFileSync(join(other, 'concurrent.txt'), 'Keep concurrent change')
+      git(other, 'add', '-A'); git(other, 'commit', '-m', 'Concurrent change'); git(other, 'push', '--quiet', 'origin', 'main')
+      writeFileSync(hook, '#!/bin/sh\nwhile read old new ref; do\n if [ "$ref" = refs/heads/main ]; then exit 1; fi\ndone\n', { mode: 0o755 })
+      return { id, status: 'succeeded', result: structured('Fix durable push') }
     })
     h.fault(); h.api.sweepFaults(); await h.settle()
     const job = h.kv.get('rsi:job:fp1')
     assert.equal(job.phase, 'committed'); assert.equal(job.commit, git(job.dir, 'rev-parse', 'HEAD'))
-    unlockLocal(r); h.faults.get('fp1').nextAttemptAt = 0
+    rmSync(hook); h.faults.get('fp1').nextAttemptAt = 0
     h.api.sweepFaults(); await h.settle()
     assert.equal(h.starts.length, 1, 'shipping resumes without another model process')
     assert.equal(h.faults.get('fp1').status, 'shipped', h.faults.get('fp1').note)
-    assert.equal(git(r.src, 'rev-parse', LOCAL), h.faults.get('fp1').commit)
     assert.equal(h.kv.get('rsi:job:fp1'), null)
   } finally { r.done() }
 })
 
+const later = async (h, ms) => { const now = Date.now; try { Date.now = () => now() + ms; h.api.sweepFaults(); await h.settle() } finally { Date.now = now } }
 
 test('an attempt that only ever continues is bounded and releases its empty workspace', async () => {
   const r = repos()
@@ -525,7 +587,7 @@ test('an attempt that only ever continues is bounded and releases its empty work
     assert.match(h.faults.get('fp1').note, /12 slices/)
     assert.equal(h.kv.get('rsi:job:fp1'), null)
     assert.equal(git(r.src, 'worktree', 'list').split('\n').length, 1)
-    assert.equal(git(r.src, 'branch', '--list', 'jarvis/repair-*'), '', 'an empty repair branch is deleted')
+    assert.equal(git(r.src, 'branch', '--list', 'jarvis/*'), '', 'an empty repair branch is deleted')
   } finally { r.done() }
 })
 
@@ -544,7 +606,7 @@ test('a scope review that fails for a non-provider reason spends an attempt inst
   } finally { r.done() }
 })
 
-test('a settled job keeps stray edits as a local commit on its repair branch', async () => {
+test('a settled desktop job returns the checkout to main and keeps stray edits as a local commit', async () => {
   const r = repos()
   try {
     let proposal
@@ -552,13 +614,14 @@ test('a settled job keeps stray edits as a local commit on its repair branch', a
       proposal = git(input.cwd, 'branch', '--show-current')
       write(input.cwd, { 'notes.txt': 'scratch investigation' })
       return { id, status: 'succeeded', result: 'NOT_A_BUG: environment problem' }
-    })
+    }, { workspace: 'checkout' })
     h.fault(); h.api.sweepFaults(); await h.settle()
     assert.equal(h.faults.get('fp1').status, 'ignored')
     assert.equal(git(r.src, 'branch', '--show-current'), 'main')
     assert.equal(git(r.src, 'status', '--porcelain'), '')
     assert.equal(git(r.src, 'show', `${proposal}:notes.txt`), 'scratch investigation')
     assert.equal(h.kv.get('rsi:job:fp1'), null)
+    assert.equal(git(r.src, 'ls-remote', r.origin, 'refs/heads/jarvis/*'), '', 'nothing unshipped is pushed')
   } finally { r.done() }
 })
 
@@ -581,19 +644,17 @@ test('a workspace whose base the agent moved is replaced instead of failing ever
   } finally { r.done() }
 })
 
-test('a verified commit that no longer applies after the local branch moves starts over on the new base', async () => {
+test('a verified commit that no longer applies after origin moves starts over on the new base', async () => {
   const r = repos()
   try {
+    const other = join(r.root, 'other'); git(r.root, 'clone', '--quiet', r.origin, other)
     let slice = 0
     const h = await harness(r, (input, id) => {
       slice++
       write(input.cwd, fix)
       if (slice === 1) {
-        const other = join(r.root, 'other')
-        git(r.src, 'worktree', 'add', '--quiet', other, LOCAL)
         writeFileSync(join(other, 'math.mjs'), 'export const add = (a, b) => b - a\n')
-        git(other, 'add', '-A'); git(other, 'commit', '--quiet', '-m', 'conflicting change')
-        git(r.src, 'worktree', 'remove', '--force', other)
+        git(other, 'add', '-A'); git(other, 'commit', '--quiet', '-m', 'conflicting change'); git(other, 'push', '--quiet', 'origin', 'main')
       }
       return { id, status: 'succeeded', result: 'Fix addition' }
     }, { maxPerDay: 0 })
@@ -601,7 +662,8 @@ test('a verified commit that no longer applies after the local branch moves star
     assert.equal(h.faults.get('fp1').status, 'open')
     assert.match(h.faults.get('fp1').note, /no longer applies/)
     assert.equal(h.kv.get('rsi:job:fp1'), null, 'the stale job is discarded')
-    assert.match(git(r.src, 'branch', '--list', 'jarvis/repair-*'), /jarvis\/repair-fp1/, 'the unshipped commit stays on a local branch')
+    assert.equal(git(r.src, 'ls-remote', r.origin, 'refs/heads/jarvis/*'), '', 'its published proposal ref is cleaned')
+    assert.match(git(r.src, 'branch', '--list', 'jarvis/*'), /jarvis\/repair-fp1/, 'the unshipped commit stays on a local branch')
     h.faults.get('fp1').nextAttemptAt = 0
     h.api.sweepFaults(); await h.settle()
     assert.equal(h.faults.get('fp1').status, 'shipped', h.faults.get('fp1').note)
@@ -626,7 +688,7 @@ test('a failing revert backs off and notifies the owner once', async () => {
   try {
     const h = await harness(r, (input, id) => { write(input.cwd, fix); return { id, status: 'succeeded', result: 'Fix addition' } })
     h.fault(); h.api.sweepFaults(); await h.settle()
-    lockLocal(r)
+    writeFileSync(join(r.origin, 'hooks', 'pre-receive'), '#!/bin/sh\nexit 1\n', { mode: 0o755 })
     h.kv.set('update:failedCommit', h.faults.get('fp1').commit)
     h.api.sweepFaults(); await h.settle()
     await later(h, 61_000)
@@ -652,5 +714,148 @@ test('empty discoveries back off until a proposal is found', async () => {
     h.api.sweepFaults(); await h.settle()
     assert.equal(discoveries(), 2)
     assert.equal(h.kv.get('self-repair:discovery-idle'), 2)
+  } finally { r.done() }
+})
+
+test('agent-driven discovery worktrees isolate node_modules so mutations cannot touch source node_modules', async () => {
+  const r = repos()
+  try {
+    mkdirSync(join(r.src, 'node_modules', 'sentinel'), { recursive: true })
+    writeFileSync(join(r.src, 'node_modules', 'sentinel', 'index.js'), 'export const ok = true\n')
+    let sawSymlink = true
+    let sawSentinel = false
+    const h = await harness(r, (input, id) => {
+      const nm = join(input.cwd, 'node_modules')
+      sawSymlink = lstatSync(nm).isSymbolicLink()
+      sawSentinel = readFileSync(join(nm, 'sentinel', 'index.js'), 'utf8').includes('ok = true')
+      // Simulate a rogue discovery agent running npm install or mutating node_modules.
+      writeFileSync(join(nm, 'sentinel', 'index.js'), 'export const ok = false // mutated\n')
+      mkdirSync(join(nm, 'rogue-pkg'), { recursive: true })
+      writeFileSync(join(nm, 'rogue-pkg', 'index.js'), 'rogue')
+      return { id, status: 'succeeded', result: proposal({ none: true }) }
+    }, { proactive: true, intervalHours: 1 })
+    h.api.sweepFaults()
+    await h.settle()
+    assert.equal(sawSymlink, false, 'agent-driven discovery worktree must use an isolated copy, not a symlink')
+    assert.equal(sawSentinel, true, 'copied node_modules should expose source packages')
+    assert.equal(readFileSync(join(r.src, 'node_modules', 'sentinel', 'index.js'), 'utf8'), 'export const ok = true\n', 'discovery agent mutations must never touch source node_modules')
+    assert.equal(existsSync(join(r.src, 'node_modules', 'rogue-pkg')), false, 'packages written in discovery worktree must not leak into source node_modules')
+  } finally { r.done() }
+})
+
+test('readonly linkModules symlinks node_modules and worktree removal leaves source intact', async () => {
+  const r = repos()
+  try {
+    mkdirSync(join(r.src, 'node_modules', 'sentinel'), { recursive: true })
+    writeFileSync(join(r.src, 'node_modules', 'sentinel', 'index.js'), 'export const ok = true\n')
+    const h = await harness(r, (_input, id) => ({ id, status: 'succeeded', result: '{}' }))
+    const dir = join(r.root, 'ro-wt')
+    mkdirSync(dir, { recursive: true })
+    writeFileSync(join(dir, 'package-lock.json'), '{}')
+    await h.api.linkModules(r.src, dir, 'readonly')
+    assert.equal(lstatSync(join(dir, 'node_modules')).isSymbolicLink(), true)
+    assert.equal(readFileSync(join(dir, 'node_modules', 'sentinel', 'index.js'), 'utf8'), 'export const ok = true\n')
+    rmSync(dir, { recursive: true, force: true })
+    assert.equal(readFileSync(join(r.src, 'node_modules', 'sentinel', 'index.js'), 'utf8'), 'export const ok = true\n')
+  } finally { r.done() }
+})
+
+test('repair worktrees isolate node_modules from mutations while verify runs build and tests', async () => {
+  const r = repos()
+  try {
+    mkdirSync(join(r.src, 'node_modules', 'sentinel'), { recursive: true })
+    writeFileSync(join(r.src, 'node_modules', 'sentinel', 'index.js'), 'original')
+    // Add a build script so fullChecks() exercises typecheck + tests + build.
+    writeFileSync(join(r.src, 'package.json'), JSON.stringify({
+      type: 'module',
+      scripts: {
+        typecheck: 'node -e 0',
+        test: 'node --test',
+        build: 'node -e "const fs = require(\'node:fs\'); if (!fs.existsSync(\'node_modules/sentinel/index.js\')) process.exit(1)"'
+      }
+    }))
+    git(r.src, 'add', 'package.json')
+    git(r.src, 'commit', '--quiet', '-m', 'add build script')
+    git(r.src, 'push', '--quiet', 'origin', 'main')
+
+    let repairWasSymlink = true
+    const h = await harness(r, (input, id) => {
+      const nm = join(input.cwd, 'node_modules')
+      repairWasSymlink = lstatSync(nm).isSymbolicLink()
+      // Simulate npm install / package mutation inside the repair worktree.
+      writeFileSync(join(nm, 'sentinel', 'index.js'), 'mutated-by-repair')
+      mkdirSync(join(nm, 'extra-installed-pkg'), { recursive: true })
+      writeFileSync(join(nm, 'extra-installed-pkg', 'index.js'), 'extra')
+      write(input.cwd, fix)
+      return { id, status: 'succeeded', result: 'Done.\nFix add() with isolated node_modules' }
+    })
+    h.fault()
+    h.api.sweepFaults()
+    await h.settle()
+    const f = h.faults.get('fp1')
+    assert.equal(f.status, 'shipped', f.note)
+    assert.equal(repairWasSymlink, false, 'repair worktree must use an isolated copy, not a symlink')
+    assert.equal(readFileSync(join(r.src, 'node_modules', 'sentinel', 'index.js'), 'utf8'), 'original', 'repair mutations must never touch source node_modules')
+    assert.equal(existsSync(join(r.src, 'node_modules', 'extra-installed-pkg')), false, 'packages installed in repair worktree must not leak into source node_modules')
+  } finally { r.done() }
+})
+
+test('linkModules falls back to npm ci when package-lock.json differs', async () => {
+  const r = repos()
+  try {
+    mkdirSync(join(r.src, 'node_modules', 'sentinel'), { recursive: true })
+    writeFileSync(join(r.src, 'node_modules', 'sentinel', 'index.js'), 'from-src')
+    const fakeBin = join(r.root, 'fake-bin')
+    mkdirSync(fakeBin, { recursive: true })
+    const logFile = join(r.root, 'npm-calls.log')
+    writeFileSync(join(fakeBin, 'npm'), `#!/bin/sh\necho "$*" >> "${logFile}"\nmkdir -p node_modules\necho "from-ci" > node_modules/.ci-marker\n`, { mode: 0o755 })
+    const prevPath = process.env.PATH
+    process.env.PATH = `${fakeBin}:${prevPath}`
+    try {
+      const h = await harness(r, (_input, id) => ({ id, status: 'succeeded', result: '{}' }))
+      for (const mode of ['readonly', 'writable']) {
+        const dir = join(r.root, `mismatch-${mode}`)
+        mkdirSync(dir, { recursive: true })
+        writeFileSync(join(dir, 'package-lock.json'), '{"lockfileVersion":3,"packages":{"changed":true}}')
+        await h.api.linkModules(r.src, dir, mode)
+        assert.equal(lstatSync(join(dir, 'node_modules')).isSymbolicLink(), false, `${mode}: lockfile mismatch must not symlink`)
+        assert.equal(existsSync(join(dir, 'node_modules', 'sentinel')), false, `${mode}: lockfile mismatch must not copy stale src node_modules`)
+        assert.equal(readFileSync(join(dir, 'node_modules', '.ci-marker'), 'utf8').trim(), 'from-ci', `${mode}: should run npm ci`)
+      }
+      const calls = readFileSync(logFile, 'utf8').trim().split('\n')
+      assert.equal(calls.length, 2)
+      assert.ok(calls.every(c => c === 'ci --no-audit --no-fund'))
+    } finally {
+      process.env.PATH = prevPath
+    }
+  } finally { r.done() }
+})
+
+test('linkModules replaces dangling symlinks, preserves internal .bin symlinks, and handles concurrent calls', async () => {
+  const r = repos()
+  try {
+    mkdirSync(join(r.src, 'node_modules', 'pkg'), { recursive: true })
+    mkdirSync(join(r.src, 'node_modules', '.bin'), { recursive: true })
+    writeFileSync(join(r.src, 'node_modules', 'pkg', 'cli.js'), 'console.log("ok")\n')
+    symlinkSync('../pkg/cli.js', join(r.src, 'node_modules', '.bin', 'pkg-cli'))
+
+    const h = await harness(r, (_input, id) => ({ id, status: 'succeeded', result: '{}' }))
+    const parent = join(r.root, 'concurrent-parent')
+    const dir = join(parent, 'wt')
+    mkdirSync(dir, { recursive: true })
+    writeFileSync(join(dir, 'package-lock.json'), '{}')
+    // Seed a dangling symlink as if a previous source moved.
+    symlinkSync(join(r.root, 'does-not-exist'), join(dir, 'node_modules'))
+
+    await Promise.all([
+      h.api.linkModules(r.src, dir, 'writable'),
+      h.api.linkModules(r.src, dir, 'writable')
+    ])
+
+    assert.equal(lstatSync(join(dir, 'node_modules')).isSymbolicLink(), false)
+    assert.equal(lstatSync(join(dir, 'node_modules', '.bin', 'pkg-cli')).isSymbolicLink(), true, 'internal .bin symlinks must be preserved')
+    assert.equal(readFileSync(join(dir, 'node_modules', '.bin', 'pkg-cli'), 'utf8'), 'console.log("ok")\n')
+    const strayTemps = readdirSync(parent).filter(f => f.startsWith('.node_modules.tmp-'))
+    assert.deepEqual(strayTemps, [], 'no staging directories should remain after concurrent linkModules')
   } finally { r.done() }
 })

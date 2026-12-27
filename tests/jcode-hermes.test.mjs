@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { loadModule } from './load-module.mjs'
+import { bothPaths, loadModule, OPS } from './load-module.mjs'
 
 globalThis.__BUILD_COMMIT__ = 'test-commit'
 globalThis.__SOURCE_DIR__ = '/tmp'
@@ -56,6 +56,16 @@ test('Jcode concurrency tracker detects write-write, write-read, and read-write 
   // Conflicts are logged
   const conflicts = concurrencyTracker.getConflicts()
   assert.ok(conflicts.length >= 2)
+})
+
+test('Jcode lets a sub-run write a file its waiting parent holds, but not a sibling', (t) => {
+  concurrencyTracker.reset()
+  t.after(() => concurrencyTracker.reset())
+  const parentOf = { child: 'parent', sibling: 'parent' }
+  const exempt = (id) => (other) => parentOf[id] === other
+  assert.equal(concurrencyTracker.acquire('parent', 'notes.md', 'write', '/workspace').conflict, null)
+  assert.equal(concurrencyTracker.acquire('child', 'notes.md', 'write', '/workspace', exempt('child')).conflict, null)
+  assert.equal(concurrencyTracker.acquire('sibling', 'notes.md', 'write', '/workspace', exempt('sibling')).conflict?.conflictingRunId, 'child')
 })
 
 function leaseFixture(t) {
@@ -143,34 +153,14 @@ test('Jcode merges same-run aliases and preserves unrelated and shared read leas
   assert.equal(concurrencyTracker.acquire('next-writer', fileAlias, 'write').conflict, null)
 })
 
-test('Hermes learning signals differentiate urgency and category for closed-loop reflection', () => {
-  const run = (id, patch = {}) => ({ id, prompt: 'Fix backend endpoint', result: 'done', status: 'succeeded', provider: 'codex', cwd: '/tmp', trigger: 'ui', ...patch })
-  const calls = n => Array.from({ length: n }, (_, i) => ({ type: 'tool_call', data: { name: 'shell', input: { command: `step ${i}` } } }))
-
-  // Standard substantial task -> normal urgency
-  const sub = policy.learningSignalWithUrgency(run('1'), calls(12), 5, false, false)
-  assert.ok(sub)
-  assert.equal(sub.urgency, 'normal')
-  assert.equal(sub.category, 'substantial_procedure')
-
-  // User correction -> high urgency (Hermes expedited reflection)
-  const corrected = [{ type: 'user', data: { text: 'Fix backend endpoint' } }, { type: 'user', data: { text: 'No, that was wrong, use port 8080 instead', steering: true } }]
-  const corr = policy.learningSignalWithUrgency(run('2'), corrected, 5, false, false)
-  assert.ok(corr)
-  assert.equal(corr.urgency, 'high')
-  assert.equal(corr.category, 'user_correction')
-
-  // Broken skill -> high urgency
-  const broken = policy.learningSignalWithUrgency(run('3', { status: 'failed' }), calls(5), 5, true, false)
-  assert.ok(broken)
-  assert.equal(broken.urgency, 'high')
-  assert.equal(broken.category, 'skill_defect')
-
-  // Recovered one-off tool failure -> queued for the normal batch, not an immediate review
-  const recov = policy.learningSignalWithUrgency(run('4'), [...calls(5), { type: 'tool_result', data: { isError: true, output: 'err' } }], 5, false, false)
-  assert.ok(recov)
-  assert.equal(recov.urgency, 'normal')
-  assert.equal(recov.category, 'tool_failure_recovery')
+test('Hermes review progress counts rounds without invented urgency categories', () => {
+  const events = Array.from({ length: 10 }, () => [
+    { type: 'tool_call', data: { name: 'shell' } },
+    { type: 'tool_result', data: { isError: false } }
+  ]).flat()
+  assert.deepEqual(policy.skillReviewProgress(events), { iterations: 10, reset: false })
+  events.push({ type: 'user', data: { text: 'Use port 8080 instead', steering: true } })
+  assert.deepEqual(policy.skillReviewProgress(events), { iterations: 10, reset: false })
 })
 
 test('Hermes skill utility and health evaluation classifies performance and actionable recommendations', () => {
@@ -199,9 +189,14 @@ test('Hermes skill utility and health evaluation classifies performance and acti
 })
 
 test('Jcode swarm ops and Hermes evaluation are exposed in ops registry', async () => {
-  const opsModule = await loadModule('src/main/ops.ts', {
+  const replies = [], launches = new Map()
+  const opsModule = await loadModule(OPS, bothPaths({
     './runs': {
-      startRun: () => ({ id: 'sub-1', status: 'queued', title: 'Subtask' }),
+      stageUserReply: (id, message) => replies.push({ id, message }),
+      startRun: ({ requestKey }) => {
+        if (!launches.has(requestKey)) launches.set(requestKey, { id: `sub-${launches.size + 1}`, status: 'queued', title: 'Subtask' })
+        return launches.get(requestKey)
+      },
       waitForRun: async (id) => ({ id, status: 'succeeded', result: 'task completed', error: null }),
       activeRunIds: () => [],
       cancelRun: () => true,
@@ -210,26 +205,29 @@ test('Jcode swarm ops and Hermes evaluation are exposed in ops registry', async 
       sendMessage: async () => ({ run: {}, steered: false }),
       steerRun: async () => ({}),
       runKind: () => 'task',
+      reviewSkillAccess: () => {},
       pauseRunAdmissions: () => true,
       resumeRunAdmissions: () => {},
-      inRunProfile: (_id, _token, fn) => fn(),
+      assertRunCapability: () => undefined,
       runGate: () => null
     },
     './concurrency-tracker': { concurrencyTracker },
     './skill-usage': skillUsage
-  })
+  }))
 
   // runs_batch
   assert.ok(opsModule.ops.runs_batch)
-  const batchResult = await opsModule.ops.runs_batch.handler({
-    tasks: [
-      { prompt: 'Analyze module A', scopedContext: true },
-      { prompt: 'Analyze module B', scopedContext: true }
-    ],
+  const batch = {
+    tasks: ['A', 'B', 'C'].map(name => ({ prompt: `Analyze module ${name}`, scopedContext: true })),
+    requestKey: 'batch-key',
     wait: true
-  }, { actor: 'agent', runId: 'parent-1' })
-  assert.equal(batchResult.runs.length, 2)
+  }
+  const ctx = { actor: 'agent', runId: 'parent-1' }
+  const batchResult = await opsModule.ops.runs_batch.handler(batch, ctx)
+  assert.deepEqual(batchResult.runs.map(r => r.id), ['sub-1', 'sub-2', 'sub-3'])
   assert.equal(batchResult.runs[0].status, 'succeeded')
+  assert.deepEqual(await opsModule.ops.runs_batch.handler(batch, ctx), batchResult)
+  assert.deepEqual([...launches.keys()], ['batch-key:0', 'batch-key:1', 'batch-key:2'])
 
   // runs_wait_many
   assert.ok(opsModule.ops.runs_wait_many)
@@ -246,16 +244,36 @@ test('Jcode swarm ops and Hermes evaluation are exposed in ops registry', async 
   assert.ok(opsModule.ops.skills_evaluate)
   const evalResult = opsModule.ops.skills_evaluate.handler({}, { actor: 'agent' })
   assert.ok(evalResult.length >= 4)
+  await opsModule.invoke('send_to_user', { text: 'Pick one', choices: ['Tea', 'Coffee'] }, { actor: 'agent', runId: 'active' })
+  assert.deepEqual(replies, [{ id: 'active', message: 'Pick one\n\n1. Tea\n2. Coffee' }])
+  await assert.rejects(opsModule.invoke('send_to_user', { text: 'Pick one', target: 'another chat' }, { actor: 'agent', runId: 'active' }))
+
 })
 
 test('a caller mistake is returned without becoming a harness fault; a crashing handler still is one', async () => {
   const recorded = []
-  const { invoke } = await loadModule('src/main/ops.ts', {
+  const { invoke } = await loadModule(OPS, bothPaths({
     './faults': { recordFault: (fault) => { recorded.push(fault.source) }, listFaults: () => [], updateFault: () => null, faultDue: () => false },
-    './runs': { runKind: () => 'task', activeRunIds: () => [], cancelRun() {}, resolveApproval() {}, instantReply() {}, sendMessage() {}, startRun() {}, steerRun() {}, waitForRun() {}, pauseRunAdmissions() {}, resumeRunAdmissions() {}, inRunProfile() {}, runGate() {} }
-  })
+    './runs': { runKind: () => 'task', reviewSkillAccess() {}, activeRunIds: () => [], cancelRun() {}, resolveApproval() {}, instantReply() {}, sendMessage() {}, stageUserReply() {}, startRun() {}, steerRun() {}, waitForRun() {}, pauseRunAdmissions() {}, resumeRunAdmissions() {}, assertRunCapability() {}, runGate() {} }
+  }))
   await assert.rejects(invoke('models_set', { provider: 'claude' }, { actor: 'user' }), { name: 'UsageError', message: /Nothing to change/ })
   assert.deepEqual(recorded, [])
   await assert.rejects(invoke('runs_get', { id: 'x' }, { actor: 'user' }), /Database is not open/)
   assert.deepEqual(recorded, ['op:runs_get'])
+})
+
+test('file leases treat case and symlink aliases of one file as the same file', async t => {
+  const { existsSync, mkdtempSync, rmSync, writeFileSync, symlinkSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const dir = mkdtempSync(join(tmpdir(), 'jarvis-lease-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  writeFileSync(join(dir, 'Notes.md'), 'x')
+  symlinkSync(dir, join(dir, 'link'))
+  const caseInsensitive = existsSync(join(dir, 'notes.md'))
+  concurrencyTracker.acquire('alias-a', join(dir, 'Notes.md'), 'write')
+  try {
+    assert.equal(concurrencyTracker.acquire('alias-b', join(dir, 'link', 'Notes.md'), 'write').conflict?.type, 'write-write')
+    if (caseInsensitive) assert.equal(concurrencyTracker.acquire('alias-c', join(dir, 'notes.md'), 'write').conflict?.type, 'write-write')
+  } finally { for (const id of ['alias-a', 'alias-b', 'alias-c']) concurrencyTracker.releaseAllForRun(id) }
 })

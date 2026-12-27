@@ -5,10 +5,10 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { execute, atomic, read } from '../resources/updater/worker.mjs'
 const commit = 'b'.repeat(40)
-function fixture(t, { badProbe = false, badChecks = false, healthy = true, staleHealth = false, liveCaller = false, staleHandoff = false, reopen } = {}) {
+function fixture(t, { badProbe = false, badChecks = false, healthy = true, staleHealth = false, liveCaller = false, staleHandoff = false, reopen, requirementMismatch = false } = {}) {
   const directory = mkdtempSync(join(tmpdir(), 'jarvis-worker-'))
   t.after(() => rmSync(directory, { recursive: true, force: true }))
-  const job = { id: 'test-job', directory, source: '/source', target: join(directory, 'Jarvis.app'), commit, appName: 'Jarvis', serviceLabel: 'test', uid: 501, reopen: true, environment: {} }
+  const job = { id: 'test-job', directory, source: '/source', target: join(directory, 'Jarvis.app'), commit, appName: 'Jarvis', serviceLabel: 'test', uid: 501, reopen: true, environment: {}, localSigning: { hash: 'a'.repeat(40), keychain: '/keychain' } }
   mkdirSync(job.target); writeFileSync(join(job.target, 'version'), 'old')
   let started = 0, sawReady = false
   const commands = []
@@ -20,6 +20,9 @@ function fixture(t, { badProbe = false, badChecks = false, healthy = true, stale
     },
     run: async (cmd, args) => {
       commands.push([cmd, args])
+      if (cmd === '/usr/bin/codesign' && args.includes('-R')) assert.match(args[args.indexOf('-R') + 1], /^=identifier /, 'codesign requires = for inline requirement expressions')
+      if (cmd === '/usr/bin/codesign' && args.includes('-r-')) return 'designated => identifier \"com.localagentharness.jarvis\" and certificate leaf = H\"' + 'a'.repeat(40) + '\"'
+      if (cmd === '/usr/bin/codesign' && args.includes('-R') && requirementMismatch) throw new Error('Signing identity mismatch')
       if (cmd === 'npm' && args[1] === 'check' && badChecks) throw new Error('Regression checks failed')
       if (cmd.endsWith('electron-builder')) {
         const app = join(directory, 'source/dist/mac-arm64/Jarvis.app')
@@ -42,7 +45,7 @@ test('independent worker probes, waits for handoff, swaps and accepts transactio
   const result = await execute(f.job, f.api)
   assert.equal(result.phase, 'succeeded'); assert.equal(f.sawReady(), true)
   assert.equal(readFileSync(join(f.job.target, 'version'), 'utf8'), 'new')
-  assert.equal(readFileSync(join(f.job.target + '.previous-test-job', 'version'), 'utf8'), 'old')
+  assert.equal(readFileSync(join(f.job.directory, 'previous.app', 'version'), 'utf8'), 'old')
   assert.ok(f.commands.some(([cmd]) => cmd === '/usr/bin/env'))
   const check = f.commands.findIndex(([cmd, args]) => cmd === 'npm' && args[1] === 'check')
   const build = f.commands.findIndex(([cmd]) => cmd.endsWith('electron-vite'))
@@ -125,5 +128,21 @@ test('success prunes bundles from older update jobs but keeps this rollback copy
   const result = await execute(f.job, f.api)
   assert.equal(result.phase, 'succeeded')
   for (const old of ['.previous-old-job', '.failed-old-job', '.updating-old-job']) assert.equal(existsSync(f.job.target + old), false)
-  assert.equal(existsSync(f.job.target + '.previous-test-job'), true)
+  assert.equal(existsSync(f.job.target + '.previous-test-job'), false)
+  assert.equal(existsSync(join(f.job.directory, 'previous.app')), true)
+})
+
+test('missing stable signer fails closed instead of installing an ad-hoc update', async t => {
+  const f = fixture(t); f.job.localSigning = null
+  const result = await execute(f.job, f.api)
+  assert.equal(result.phase, 'failed'); assert.match(result.message, /stable signing/)
+  assert.equal(f.started(), 0)
+  assert.ok(!f.commands.some(([cmd, args]) => cmd === '/usr/bin/codesign' && args.includes('--sign') && args.includes('-')))
+})
+test('a new build with a changed identity is rejected before app handoff', async t => {
+  const f = fixture(t, { requirementMismatch: true })
+  const result = await execute(f.job, f.api)
+  assert.equal(result.phase, 'failed'); assert.match(result.message, /identity mismatch/)
+  assert.equal(f.sawReady(), false); assert.equal(f.started(), 0)
+  assert.equal(readFileSync(join(f.job.target, 'version'), 'utf8'), 'old')
 })

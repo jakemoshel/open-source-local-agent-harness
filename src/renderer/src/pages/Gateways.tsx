@@ -1,6 +1,6 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { Link } from 'react-router-dom'
-import { Hash, MessageSquare, RefreshCw, X } from 'lucide-react'
+import { Hash, MessageSquare, RefreshCw, Shield } from 'lucide-react'
 import type { EnvEntry, GatewayStatus, HarnessConfig } from '@shared/types'
 import { call, useOp } from '@/lib/api'
 import { ago } from '@/lib/format'
@@ -10,35 +10,6 @@ import { useAction } from '@/components/toast'
 import { useAutoSave } from '@/lib/autosave'
 
 type Row = GatewayStatus & { config: HarnessConfig['gateways']['slack'] & HarnessConfig['gateways']['imessage'] }
-
-function Chips({ values, onChange, placeholder }: { values: string[]; onChange: (v: string[]) => void; placeholder: string }) {
-  const [draft, setDraft] = useState('')
-  const add = () => {
-    const parts = draft.split(/[,\s]+/).filter(Boolean)
-    if (parts.length) onChange(Array.from(new Set([...values, ...parts])))
-    setDraft('')
-  }
-  return (
-    <div className="flex min-h-8 flex-wrap items-center gap-1.5 rounded-md border border-line-2 bg-bg px-1.5 py-1">
-      {values.map((v) => (
-        <span key={v} className="inline-flex h-6 items-center gap-1 rounded bg-bg-3 pr-1 pl-2 font-mono text-xs">
-          {v}
-          <button onClick={() => onChange(values.filter((x) => x !== v))} className="rounded p-0.5 text-fg-3 hover:text-fg">
-            <X className="size-3" />
-          </button>
-        </span>
-      ))}
-      <input
-        value={draft}
-        onChange={(e) => setDraft(e.target.value)}
-        onKeyDown={(e) => (e.key === 'Enter' || e.key === ',') && (e.preventDefault(), add())}
-        onBlur={add}
-        placeholder={values.length ? '' : placeholder}
-        className="h-6 min-w-32 flex-1 bg-transparent px-1 font-mono text-xs outline-none placeholder:font-sans placeholder:text-fg-3"
-      />
-    </div>
-  )
-}
 
 function GatewayCard({ g, envKeys }: { g: Row; envKeys: Set<string> }) {
   const act = useAction()
@@ -76,9 +47,6 @@ function GatewayCard({ g, envKeys }: { g: Row; envKeys: Set<string> }) {
                 .
               </div>
             )}
-            <Field label="Allowed Slack user IDs" hint="Everyone else is ignored.">
-              <Chips values={c.allowedUsers ?? []} onChange={(v) => setC({ ...c, allowedUsers: v })} placeholder="U012ABCDEF" />
-            </Field>
             <label className="flex items-center gap-3 text-[13px]">
               <Switch checked={c.replyInThread} onChange={(v) => setC({ ...c, replyInThread: v })} /> Reply in threads for channel mentions
             </label>
@@ -116,12 +84,9 @@ function GatewayCard({ g, envKeys }: { g: Row; envKeys: Set<string> }) {
               </>
             ) : (
               <div className="text-[13px] text-fg-2">
-                Reads new messages from Messages on this Mac and replies through Messages.app. Needs <b>Full Disk Access</b> for Mac Mini Jarvis and permission to control Messages.
+                Reads new messages from Messages on this Mac and replies through Messages.app. Needs <b>Full Disk Access</b> for Jarvis and permission to control Messages.
               </div>
             )}
-            <Field label="Allowed senders" hint="Numbers or Apple IDs.">
-              <Chips values={c.allowedHandles ?? []} onChange={(v) => setC({ ...c, allowedHandles: v })} placeholder="+15551234567" />
-            </Field>
           </>
         )}
         <div className="grid grid-cols-2 gap-3">
@@ -144,24 +109,52 @@ function GatewayCard({ g, envKeys }: { g: Row; envKeys: Set<string> }) {
   )
 }
 
-/** Who may message Jarvis. Saved by the owner here, never by an agent. */
 function OwnerCard() {
-  const { data, reload } = useOp<{ phone: string | null; slack: string | null }>('owner_get')
-  const [phone, setPhone] = useState<string | null>(null)
-  const [slack, setSlack] = useState<string | null>(null)
+  const { data: owner, reload } = useOp<{ phone: string | null; slack: string | null }>('owner_get', {})
   const act = useAction()
-  if (!data) return null
-  const save = async () => {
-    if (await act(() => call('owner_set', { phone: phone ?? data.phone ?? '', slack: slack ?? data.slack ?? '' }), 'Saved')) { setPhone(null); setSlack(null); await reload() }
-  }
+  const [phone, setPhone] = useState('')
+  const [slack, setSlack] = useState('')
+  useEffect(() => {
+    if (!owner) return
+    setPhone(owner.phone ?? '')
+    setSlack(owner.slack ?? '')
+  }, [owner])
+
+  const dirty = owner != null && (phone.trim() !== (owner.phone ?? '') || slack.trim() !== (owner.slack ?? ''))
+
   return (
-    <Card className="mb-6 px-4 py-3">
-      <div className="mb-1 text-[13px] font-medium">Owner</div>
-      <div className="mb-3 text-[13px] text-fg-2">Only these identities can message Jarvis. Leave one empty to block that gateway.</div>
-      <div className="flex items-end gap-3">
-        <Field label="iMessage number" className="flex-1"><Input mono value={phone ?? data.phone ?? ''} onChange={(e) => setPhone(e.target.value)} placeholder="+15551234567" /></Field>
-        <Field label="Slack member ID" className="flex-1"><Input mono value={slack ?? data.slack ?? ''} onChange={(e) => setSlack(e.target.value)} placeholder="U0123ABCD" /></Field>
-        <Button variant="primary" disabled={phone === null && slack === null} onClick={() => void save()}>Save</Button>
+    <Card className="mb-6">
+      <div className="flex items-center gap-3 border-b border-line px-4 py-3">
+        <div className="flex size-8 items-center justify-center rounded-md border border-line">
+          <Shield className="size-4" />
+        </div>
+        <div className="min-w-0 flex-1">
+          <div className="text-sm font-semibold">Owner identity</div>
+          <div className="text-xs text-fg-2">
+            Only these identities can send commands over iMessage or Slack. Leave blank to keep that gateway closed.
+          </div>
+        </div>
+        <Button
+          size="sm"
+          variant="primary"
+          disabled={!dirty}
+          onClick={() =>
+            act(async () => {
+              await call('owner_set', { phone, slack })
+              reload()
+            }, 'Saved owner identity')
+          }
+        >
+          Save
+        </Button>
+      </div>
+      <div className="grid grid-cols-2 gap-4 p-4">
+        <Field label="Phone number (iMessage)" hint="Include country code, e.g. +15551234567">
+          <Input mono value={phone} onChange={(e) => setPhone(e.target.value)} placeholder="+15551234567" />
+        </Field>
+        <Field label="Slack member ID" hint="Profile → More → Copy member ID, e.g. U0123ABCD">
+          <Input mono value={slack} onChange={(e) => setSlack(e.target.value)} placeholder="U0123ABCD" />
+        </Field>
       </div>
     </Card>
   )

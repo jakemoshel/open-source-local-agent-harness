@@ -1,33 +1,33 @@
 import { Suspense, useEffect, useState } from 'react'
 import { NavLink, Outlet, useLocation, useNavigate } from 'react-router-dom'
 import { Command } from 'cmdk'
-import { Play, Plus, Search, ShieldAlert } from 'lucide-react'
-import type { Approval, AuthStatus, Run } from '@shared/types'
-import { call, useOp } from '@/lib/api'
+import { PanelTop, Play, Plus, Search } from 'lucide-react'
+import type { AuthStatus, Run } from '@shared/types'
+import { ea, useBus, useOp } from '@/lib/api'
+import { patchRunsByStatus } from '@/lib/live-state'
+import { syncMatchesChannels } from '@/lib/op-refresh'
 import { cx } from '@/lib/cx'
-import { Button, Mark, StatusDot } from './ui'
+import { Mark, StatusDot } from './ui'
 import { NewRunModal } from './NewRun'
-import { useAction } from './toast'
 
 const tabs = [
   { to: '/chat', label: 'Chat' },
   { to: '/runs', label: 'Runs' },
   { to: '/schedules', label: 'Schedules' },
+  { to: '/calendar', label: 'Calendar' },
+  { to: '/meetings', label: 'Meetings' },
   { to: '/memory', label: 'Memory' },
   { to: '/skills', label: 'Skills' },
   { to: '/terminal', label: 'Terminal' },
-  { to: '/settings', label: 'Settings' },
-  { to: '/profiles', label: `Profile: ${sessionStorage.getItem('jarvis-profile') || 'owner'}` }
+  { to: '/settings', label: 'Settings' }
 ]
 
 const settingsTabs = [
   { to: '/settings', label: 'General' },
-  { to: '/profiles', label: 'Profiles' },
   { to: '/system', label: 'System' },
   { to: '/gateways', label: 'Gateways' },
   { to: '/integrations', label: 'Integrations' },
   { to: '/env', label: 'Env' },
-  { to: '/safeguards', label: 'Safeguards' },
   { to: '/activity', label: 'Activity' }
 ]
 
@@ -35,7 +35,10 @@ const allPages = [...tabs, ...settingsTabs.slice(1), { to: '/overview', label: '
 
 /** Silent when both subscriptions are fine; only speaks up when something needs a sign-in. */
 function AuthPill() {
-  const { data } = useOp<AuthStatus>('auth_status', {}, { refreshOn: ['config:changed'] })
+  const { data, setData } = useOp<AuthStatus>('auth_status', {}, { refreshOn: ['config:changed'] })
+  useBus(['auth:updated'], (_channel, payload) => {
+    if (payload) setData(payload as AuthStatus)
+  })
   if (!data || (data.claude.ok && data.codex.ok)) return null
   const some = data.claude.ok || data.codex.ok
   return (
@@ -43,36 +46,6 @@ function AuthPill() {
       <span className={cx('size-2 rounded-full', some ? 'bg-amber' : 'bg-red')} />
       {some ? `${data.claude.ok ? 'Codex' : 'Claude'} signed out` : 'Sign in'}
     </NavLink>
-  )
-}
-
-function ApprovalsBar() {
-  const { data, reload } = useOp<Approval[]>('approvals_list', { status: 'pending' }, { refreshOn: ['approval:update'] })
-  const act = useAction()
-  const navigate = useNavigate()
-  if (!data?.length) return null
-  const a = data[0]
-  const subject = typeof a.input.command === 'string' ? a.input.command : typeof a.input.file_path === 'string' ? a.input.file_path : JSON.stringify(a.input)
-  return (
-    <div className="flex items-center gap-3 border-b border-purple/30 bg-purple/8 px-6 py-2 text-[13px]">
-      <ShieldAlert className="size-4 shrink-0 text-purple" />
-      <div className="min-w-0 flex-1 truncate">
-        <span className="font-medium">{a.tool}</span> <span className="font-mono text-fg-2">{subject}</span>
-        {data.length > 1 && <span className="ml-2 text-fg-3">+{data.length - 1} more</span>}
-      </div>
-      <Button size="sm" variant="ghost" onClick={() => navigate(`/runs/${a.runId}`)}>
-        View run
-      </Button>
-      <Button size="sm" onClick={() => act(() => call('approvals_resolve', { id: a.id, approve: false })).then(reload)}>
-        Deny
-      </Button>
-      <Button size="sm" title="Approve, and stop asking about this exact action" onClick={() => act(() => call<{ allowedAlways?: string }>('approvals_resolve', { id: a.id, approve: true, always: true })).then(reload)}>
-        Always allow
-      </Button>
-      <Button size="sm" variant="primary" onClick={() => act(() => call('approvals_resolve', { id: a.id, approve: true })).then(reload)}>
-        Approve
-      </Button>
-    </div>
   )
 }
 
@@ -150,8 +123,19 @@ export function Shell() {
   const [newRun, setNewRun] = useState(false)
   const location = useLocation()
   const navigate = useNavigate()
-  // Busy runs send many updates; recount at most once a second instead of once per update.
-  const { data: running } = useOp<Run[]>('runs_list', { status: 'running', limit: 50 }, { refreshOn: ['run:update'], throttleMs: 1000 })
+  // Patch the active-run list in memory from run:update payloads instead of re-querying SQLite on every update.
+  const { data: running, setData: setRunning, reload: reloadRunning } = useOp<Run[]>('runs_list', { status: 'running', limit: 50 })
+  useBus(['run:update', 'window:sync'], (channel, payload) => {
+    if (channel === 'window:sync') {
+      if (syncMatchesChannels(payload, ['run:update'])) void reloadRunning()
+      return
+    }
+    if (!payload) {
+      void reloadRunning()
+      return
+    }
+    setRunning((prev) => patchRunsByStatus(prev, payload as Run, 'running', 50))
+  })
   const active = running?.length ?? 0
   const inSettings = settingsTabs.some((t) => location.pathname === t.to)
 
@@ -184,7 +168,7 @@ export function Shell() {
       <header className="drag sticky top-0 workspace-header z-40 border-b border-line">
         <div className="flex h-12 items-center gap-2 pr-3 pl-[88px]">
           <Mark className="size-5" />
-          <span className="font-serif text-xl font-semibold tracking-tight">Jarvis</span>
+          <span className="text-base font-semibold">Jarvis</span>
           {active > 0 && (
             <span className="flex items-center gap-1.5 text-xs text-fg-3">
               <StatusDot status="running" className="size-1.5" /> {active}
@@ -196,7 +180,7 @@ export function Shell() {
               key={t.to}
               to={t.to}
               className={({ isActive }) =>
-                  cx('shrink-0 rounded-lg px-3 py-1.5 text-[13px] transition-colors', isActive || (t.to === '/settings' && inSettings && location.pathname !== '/profiles') ? 'bg-accent-subtle text-accent' : 'text-fg-3 hover:text-fg')
+                  cx('shrink-0 rounded-lg px-3 py-1.5 text-[13px] transition-colors', isActive || (t.to === '/settings' && inSettings) ? 'bg-accent-subtle text-accent' : 'text-fg-3 hover:text-fg')
                 }
               >
                 {t.label}
@@ -205,6 +189,9 @@ export function Shell() {
           </nav>
           <div className="flex-1" />
           <AuthPill />
+          <button onClick={() => void ea.togglePanel()} aria-label="Quick Panel" title="Quick Panel (⌘⇧J)" className="no-drag flex size-8 items-center justify-center rounded-md text-fg-3 hover:bg-hover hover:text-fg">
+            <PanelTop className="size-4" />
+          </button>
           <button onClick={() => setPalette(true)} aria-label="Search pages and runs" title="Search (⌘K)" className="no-drag flex size-8 items-center justify-center rounded-md text-fg-3 hover:bg-hover hover:text-fg">
             <Search className="size-4" />
           </button>
@@ -222,7 +209,6 @@ export function Shell() {
           </nav>
         )}
       </header>
-      <ApprovalsBar />
       {location.pathname.startsWith('/chat') ? (
         <main className="min-h-0 flex-1">
           <Suspense fallback={null}>

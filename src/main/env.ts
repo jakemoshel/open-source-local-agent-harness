@@ -1,9 +1,7 @@
-import { closeSync, existsSync, fsyncSync, openSync, readFileSync, renameSync, writeSync } from 'node:fs'
+import { closeSync, existsSync, fsyncSync, openSync, readFileSync, renameSync, rmSync, writeSync } from 'node:fs'
 import { parse } from 'dotenv'
 import type { EnvEntry } from '@shared/types'
 import { loginEnv, paths, resolveLoginPath } from './paths'
-import { isOwner } from './profile-context'
-import { join } from 'node:path'
 
 const BILLING_PATTERNS: [RegExp, string][] = [
   [/^ANTHROPIC_/, 'Anthropic API credentials or endpoints (subscription OAuth only)'],
@@ -27,7 +25,13 @@ function quote(v: string): string {
   if (/^[A-Za-z0-9_./:@+-]*$/.test(v)) return v
   // dotenv keeps single- and backtick-quoted values verbatim (including newlines) and only expands \n in
   // double quotes, so JSON-style escaping would corrupt backslashes. Use a quote the value doesn't contain.
-  const q = ["'", '`', '"'].find((c) => !v.includes(c)) ?? "'"
+  const q = ["'", '`', '"'].find((c) => !v.includes(c))
+  // With no available delimiter, dotenv would treat a newline as another variable and # as a comment.
+  // Fail before replacing the existing file rather than silently corrupting values or adding keys.
+  if (!q) {
+    if (/[#\r\n]/.test(v) || /^\s|\s$/.test(v)) throw new Error('Cannot safely serialize an environment value containing every quote type')
+    return v
+  }
   return `${q}${v}${q}`
 }
 
@@ -36,9 +40,15 @@ export function writeEnvFile(vars: Record<string, string>): void {
     .sort(([a], [b]) => a.localeCompare(b))
     .map(([k, v]) => `${k}=${quote(v)}`)
     .join('\n')
+  const parsed = parse(body)
+  if (Object.keys(parsed).length !== Object.keys(vars).length || Object.entries(vars).some(([key, value]) => parsed[key] !== value)) {
+    throw new Error('Cannot safely serialize an environment value without changing its contents')
+  }
   // Created 0600 from the first byte (no world-readable window) and swapped in atomically.
   const tmp = `${paths.env}.tmp`
-  const fd = openSync(tmp, 'w', 0o600)
+  // openSync's mode only applies to a new file: a leftover temp file would carry its old permissions onto .env.
+  rmSync(tmp, { force: true })
+  const fd = openSync(tmp, 'wx', 0o600)
   try {
     writeSync(fd, body + '\n')
     fsyncSync(fd)
@@ -64,23 +74,15 @@ export function listEnv(): EnvEntry[] {
 /** withEnvFile: false leaves out ~/.jarvis/.env, for runs that must not see the user's secrets. */
 export function agentEnv(extra: Record<string, string> = {}, { withEnvFile = true } = {}): Record<string, string> {
   const out: Record<string, string> = {}
-  const inherited = isOwner() ? { ...process.env, ...loginEnv() } : Object.fromEntries(['HOME', 'USER', 'LOGNAME', 'SHELL', 'TMPDIR', 'LANG', 'LC_ALL'].flatMap((key) => process.env[key] ? [[key, process.env[key]!]] : []))
-  for (const [k, v] of Object.entries(inherited)) {
+  for (const [k, v] of Object.entries({ ...process.env, ...loginEnv() })) {
     if (v === undefined || billingReason(k)) continue
     if (k.startsWith('ELECTRON_') || k === 'NODE_OPTIONS' || k.startsWith('CLAUDECODE') || k === 'CLAUDE_CODE_ENTRYPOINT') continue
     out[k] = v
   }
   if (withEnvFile) for (const [k, v] of Object.entries(readEnvFile())) if (!billingReason(k)) out[k] = v
   for (const [k, v] of Object.entries(extra)) if (!billingReason(k)) out[k] = v
-  // File-supplied variables cannot re-enable process injection or select someone else's login.
-  for (const key of Object.keys(out)) if (key === 'NODE_OPTIONS' || key.startsWith('ELECTRON_') || key.startsWith('DYLD_') || key.startsWith('LD_')) delete out[key]
-  if (!isOwner()) {
-    out.CLAUDE_CONFIG_DIR = join(paths.home, 'auth', 'claude')
-    out.CLAUDE_SECURESTORAGE_CONFIG_DIR = out.CLAUDE_CONFIG_DIR
-    out.CODEX_HOME = join(paths.home, 'auth', 'codex')
-    // Their own account's claude.ai connectors stay off too: connections are the owner's only.
-    out.ENABLE_CLAUDEAI_MCP_SERVERS = 'false'
-  }
+  // File-supplied variables cannot re-enable process injection.
+  for (const key of Object.keys(out)) if (key === 'JARVIS_WEBHOOK_SECRET' || key.startsWith('JARVIS_REMOTE_MCP_') || key === 'NODE_OPTIONS' || key.startsWith('ELECTRON_') || key.startsWith('DYLD_') || key.startsWith('LD_')) delete out[key]
   out.PATH = resolveLoginPath()
   return out
 }

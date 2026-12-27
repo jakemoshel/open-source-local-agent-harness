@@ -3,10 +3,10 @@ import { randomBytes } from 'node:crypto'
 import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
-import { ROOT_HOME } from './profile-context'
+import { HOME } from './paths'
 
 const run = promisify(execFile)
-const NAME = 'Mac Mini Jarvis Local Signing'
+const NAME = 'Jarvis Local Signing'
 
 /**
  * A self-signed code-signing identity kept in Jarvis's own keychain. Ad-hoc signatures change with every
@@ -14,11 +14,13 @@ const NAME = 'Mac Mini Jarvis Local Signing'
  * Signing every build with the same certificate keeps those grants across updates.
  */
 export async function localSigningIdentity(): Promise<{ hash: string; keychain: string }> {
-  const dir = join(ROOT_HOME, 'signing')
+  const dir = join(HOME, 'signing')
   const keychain = join(dir, 'jarvis-signing.keychain-db')
   const pwFile = join(dir, 'keychain-password')
   const certFile = join(dir, 'cert.pem')
-  if (!existsSync(keychain) || !existsSync(pwFile) || !existsSync(certFile)) await create(dir, keychain, pwFile, certFile)
+  const present = [keychain, pwFile, certFile].map(existsSync)
+  if (existsSync(dir) && !present.every(Boolean)) throw new Error('Jarvis signing identity is incomplete. Restore the existing signing files; refusing to regenerate a certificate and invalidate macOS permissions.')
+  if (!present.some(Boolean)) await create(dir, keychain, pwFile, certFile)
   const password = readFileSync(pwFile, 'utf8').trim()
   await run('/usr/bin/security', ['unlock-keychain', '-p', password, keychain])
   const { stdout } = await run('/usr/bin/openssl', ['x509', '-in', certFile, '-noout', '-fingerprint', '-sha1'])

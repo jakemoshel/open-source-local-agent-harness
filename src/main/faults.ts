@@ -1,9 +1,9 @@
 import type { RsiAssessment } from '@shared/rsi'
 import { createHash } from 'node:crypto'
 import { homedir } from 'node:os'
+import { inspect } from 'node:util'
 import { bus } from './bus'
 import { getDb } from './db'
-import { OWNER_ID, withProfile } from './profile-context'
 import { classifyFailure } from './providers/failures'
 
 /**
@@ -73,13 +73,32 @@ function faultFingerprint(source: string, name: string, message: string, stack =
   return createHash('sha1').update([source, name, normalizeMessage(message), ...stackFrames(stack)].join('\n')).digest('hex').slice(0, 12)
 }
 
-function errorParts(error: unknown): { name: string; message: string; stack: string } {
-  if (error instanceof Error) return { name: error.name, message: error.message, stack: error.stack ?? '' }
-  if (error && typeof error === 'object' && 'message' in error) {
-    const e = error as { name?: unknown; message?: unknown; stack?: unknown }
-    return { name: String(e.name ?? 'Error'), message: String(e.message), stack: String(e.stack ?? '') }
+/** Never throws, whatever the value (a throwing getter, a Proxy, a null-prototype object): the evidence must survive. */
+const describe = (value: unknown): string => {
+  try { return inspect(value, { depth: 3, maxArrayLength: 20, maxStringLength: 1000, customInspect: false, getters: false }) } catch { return `[uninspectable ${typeof value}]` }
+}
+
+function errorParts(error: unknown, source: string): { name: string; message: string; stack: string } {
+  try {
+    if (error instanceof Error) return { name: String(error.name), message: String(error.message), stack: String(error.stack ?? '') }
+    if (error && typeof error === 'object' && 'message' in error) {
+      const e = error as { name?: unknown; message?: unknown; stack?: unknown }
+      return { name: String(e.name ?? 'Error'), message: String(e.message), stack: String(e.stack ?? '') }
+    }
+    if (source !== 'rejection') return { name: 'Error', message: String(error), stack: '' }
+  } catch { /* A hostile value: describe it without calling into it. */ }
+  if (source === 'rejection') {
+    // A missing reason has no originating stack. Do not invent an Error or a code-bug diagnosis.
+    const message = error === undefined ? 'Promise rejected without a reason (undefined)' : `Promise rejected with a non-Error value: ${describe(error)}`
+    return { name: 'UnhandledRejection', message, stack: '' }
   }
-  return { name: 'Error', message: String(error), stack: '' }
+  return { name: 'Error', message: describe(error), stack: '' }
+}
+
+/** Keep the process log and fault ledger consistent, without synthesizing an originating stack. */
+export function formatFaultError(error: unknown, source: string): string {
+  const { name, message, stack } = errorParts(error, source)
+  return stack || `${name}: ${message}`
 }
 
 type FaultRow = {
@@ -102,24 +121,22 @@ interface FaultInput {
   assessment?: RsiAssessment
 }
 
-/** Records one occurrence in the owner's database (the harness code is shared by every profile). */
+/** Records one occurrence in the fault ledger. */
 export function recordFault(input: FaultInput, now = Date.now()): Fault | null {
   try {
-    const { name, message, stack } = errorParts(input.error)
+    const { name, message, stack } = errorParts(input.error, input.source)
     const fingerprint = faultFingerprint(input.source, name, message, stack)
     const sample = [stack || `${name}: ${message}`, input.context ? `Context: ${input.context}` : ''].filter(Boolean).join('\n').slice(0, 6000)
-    const fault = withProfile(OWNER_ID, () => {
-      const row = getDb().prepare(`
-        INSERT INTO faults (fingerprint, source, cls, name, message, sample, count, window_count, window_start, first_seen, last_seen, status, attempts, next_attempt_at, assessment)
-        VALUES (@fingerprint, @source, @cls, @name, @message, @sample, 1, 1, @now, @now, @now, 'open', 0, 0, @assessment)
-        ON CONFLICT(fingerprint) DO UPDATE SET
-          count = count + 1,
-          window_count = CASE WHEN @now - window_start > @window THEN 1 ELSE window_count + 1 END,
-          window_start = CASE WHEN @now - window_start > @window THEN @now ELSE window_start END,
-          last_seen = @now, message = @message, sample = @sample, assessment = COALESCE(@assessment, assessment)
-        RETURNING *`).get({ fingerprint, source: input.source, cls: classifyFault(input.source, name, message), name, message: message.slice(0, 2000), sample, now, window: FAULT_WINDOW_MS, assessment: input.assessment ? JSON.stringify(input.assessment) : null }) as FaultRow
-      return toFault(row)
-    })
+    const row = getDb().prepare(`
+      INSERT INTO faults (fingerprint, source, cls, name, message, sample, count, window_count, window_start, first_seen, last_seen, status, attempts, next_attempt_at, assessment)
+      VALUES (@fingerprint, @source, @cls, @name, @message, @sample, 1, 1, @now, @now, @now, 'open', 0, 0, @assessment)
+      ON CONFLICT(fingerprint) DO UPDATE SET
+        count = count + 1,
+        window_count = CASE WHEN @now - window_start > @window THEN 1 ELSE window_count + 1 END,
+        window_start = CASE WHEN @now - window_start > @window THEN @now ELSE window_start END,
+        last_seen = @now, message = @message, sample = @sample, assessment = COALESCE(@assessment, assessment)
+      RETURNING *`).get({ fingerprint, source: input.source, cls: classifyFault(input.source, name, message), name, message: message.slice(0, 2000), sample, now, window: FAULT_WINDOW_MS, assessment: input.assessment ? JSON.stringify(input.assessment) : null }) as FaultRow
+    const fault = toFault(row)
     bus.emit('fault:recorded', fault)
     return fault
   } catch {
@@ -135,14 +152,14 @@ export function faultDue(f: Fault, now = Date.now()): boolean {
 }
 
 export function getFault(fingerprint: string): Fault | null {
-  const row = withProfile(OWNER_ID, () => getDb().prepare('SELECT * FROM faults WHERE fingerprint = ?').get(fingerprint)) as FaultRow | undefined
+  const row = getDb().prepare('SELECT * FROM faults WHERE fingerprint = ?').get(fingerprint) as FaultRow | undefined
   return row ? toFault(row) : null
 }
 
 export function listFaults(opts: { status?: FaultStatus; cls?: FaultClass; limit?: number } = {}): Fault[] {
-  const rows = withProfile(OWNER_ID, () => getDb().prepare(`
+  const rows = getDb().prepare(`
     SELECT * FROM faults WHERE (@status IS NULL OR status = @status) AND (@cls IS NULL OR cls = @cls)
-    ORDER BY last_seen DESC LIMIT @limit`).all({ status: opts.status ?? null, cls: opts.cls ?? null, limit: Math.min(200, opts.limit ?? 50) })) as FaultRow[]
+    ORDER BY last_seen DESC LIMIT @limit`).all({ status: opts.status ?? null, cls: opts.cls ?? null, limit: Math.min(200, opts.limit ?? 50) }) as FaultRow[]
   return rows.map(toFault)
 }
 
@@ -150,8 +167,8 @@ export function updateFault(fingerprint: string, patch: Partial<Pick<Fault, 'sta
   const cols: Record<string, string> = { status: 'status', attempts: 'attempts', nextAttemptAt: 'next_attempt_at', repairRunId: 'repair_run_id', commit: 'commit_sha', note: 'note', assessment: 'assessment' }
   const keys = Object.keys(patch).filter((k) => k in cols && patch[k as keyof typeof patch] !== undefined)
   if (!keys.length) return getFault(fingerprint)
-  const row = withProfile(OWNER_ID, () => getDb().prepare(`UPDATE faults SET ${keys.map((k) => `${cols[k]} = @${k}`).join(', ')} WHERE fingerprint = @fingerprint RETURNING *`)
-    .get({ ...Object.fromEntries(keys.map((k) => [k, k === 'assessment' && patch.assessment ? JSON.stringify(patch.assessment) : patch[k as keyof typeof patch]])), fingerprint })) as FaultRow | undefined
+  const row = getDb().prepare(`UPDATE faults SET ${keys.map((k) => `${cols[k]} = @${k}`).join(', ')} WHERE fingerprint = @fingerprint RETURNING *`)
+    .get({ ...Object.fromEntries(keys.map((k) => [k, k === 'assessment' && patch.assessment ? JSON.stringify(patch.assessment) : patch[k as keyof typeof patch]])), fingerprint }) as FaultRow | undefined
   if (!row) return null
   const fault = toFault(row)
   bus.emit('fault:updated', fault)
@@ -159,18 +176,27 @@ export function updateFault(fingerprint: string, patch: Partial<Pick<Fault, 'sta
 }
 
 
+const nextDueFaultStmts = new WeakMap<ReturnType<typeof getDb>, ReturnType<ReturnType<typeof getDb>['prepare']>>()
+
 /** Filter eligibility before ordering/limiting so old due work cannot disappear behind recent noise. */
 export function nextDueFault(maxAttempts = 0, now = Date.now()): Fault | null {
-  const row = withProfile(OWNER_ID, () => getDb().prepare(`SELECT * FROM faults
-    WHERE status = 'open' AND cls != 'env' AND next_attempt_at <= @now
-      AND (@attempts = 0 OR attempts < @attempts)
-      AND (cls = 'code' OR (window_count >= 3 AND @now - window_start <= @window))
-    ORDER BY COALESCE(json_extract(assessment, '$.priority'), 50) + MIN(count, 20) + MIN((@now-first_seen)/3600000, 30) DESC, first_seen ASC
-    LIMIT 1`).get({ now, attempts: maxAttempts, window: FAULT_WINDOW_MS })) as FaultRow | undefined
+  const db = getDb()
+  let st = nextDueFaultStmts.get(db)
+  if (!st) {
+    st = db.prepare(`SELECT * FROM faults
+      WHERE status = 'open' AND next_attempt_at <= @now
+        AND (cls = 'code' OR (cls = 'unknown' AND window_count >= 3))
+        AND (cls = 'code' OR @now - window_start <= @window)
+        AND (@attempts = 0 OR attempts < @attempts)
+      ORDER BY COALESCE(json_extract(assessment, '$.priority'), 50) + MIN(count, 20) + MIN((@now-first_seen)/3600000, 30) DESC, first_seen ASC
+      LIMIT 1`)
+    nextDueFaultStmts.set(db, st)
+  }
+  const row = st.get({ now, attempts: maxAttempts, window: FAULT_WINDOW_MS }) as FaultRow | undefined
   return row ? toFault(row) : null
 }
 
 /** Reset every interrupted job, including those beyond a UI page. */
 export function reopenInterruptedFaults(): void {
-  withProfile(OWNER_ID, () => getDb().prepare("UPDATE faults SET status = 'open' WHERE status = 'repairing'").run())
+  getDb().prepare("UPDATE faults SET status = 'open' WHERE status = 'repairing'").run()
 }

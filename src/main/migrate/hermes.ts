@@ -15,7 +15,7 @@ import { skillsDir } from '../skills'
 import { bus } from '../bus'
 
 export function detectHermes(): { path: string; realPath: string; markers: string[] }[] {
-  const candidates = [process.env.HERMES_HOME, join(homedir(), '.hermes')].filter(Boolean) as string[]
+  const candidates = [process.env.HERMES_HOME, join(homedir(), 'Desktop/Hermes/HermesHome'), join(homedir(), '.hermes')].filter(Boolean) as string[]
   const seen = new Set<string>()
   const out: { path: string; realPath: string; markers: string[] }[] = []
   for (const p of candidates) {
@@ -277,15 +277,7 @@ export function planMigration(home: string): MigrationPlan {
     add({ id: `mcp:${name}`, kind: 'mcp', label: `MCP server: ${name}`, source: 'config.yaml → mcp_servers', target: paths.mcp, action: 'convert', conflict: name in files.mcp.value.mcpServers, note: server.command ? `${server.command} ${(server.args ?? []).join(' ')}` : server.url })
   }
 
-  const listFrom = (...keys: string[]) =>
-    keys
-      .map((k) => env[k])
-      .filter(Boolean)
-      .flatMap((v) => v.split(/[,\s]+/))
-      .filter(Boolean)
-
   if (env.SLACK_BOT_TOKEN || env.SLACK_APP_TOKEN) {
-    const users = listFrom('SLACK_ALLOWED_USERS', 'SLACK_ALLOWED_USER_IDS')
     add({
       id: 'gateway:slack',
       kind: 'gateway',
@@ -294,13 +286,12 @@ export function planMigration(home: string): MigrationPlan {
       target: 'config.json → gateways.slack',
       action: 'convert',
       conflict: false,
-      note: `Allowlist: ${users.length ? users.join(', ') : 'none (all workspace users)'} · imported disabled; enable after stopping the Hermes gateway`
+      note: 'Only your Slack user is answered · imported disabled; enable after stopping the Hermes gateway'
     })
   }
   const imKeys = envKeys.filter((k) => /IMESSAGE|BLUEBUBBLES/i.test(k))
   const imConfig = (config.imessage ?? (config.platforms as Record<string, unknown> | undefined)?.imessage) as Record<string, unknown> | undefined
   if (imKeys.length || imConfig) {
-    const handles = [...listFrom(...imKeys.filter((k) => /ALLOWED/i.test(k))), ...((imConfig?.allowed_users as string[] | undefined) ?? [])]
     add({
       id: 'gateway:imessage',
       kind: 'gateway',
@@ -309,7 +300,7 @@ export function planMigration(home: string): MigrationPlan {
       target: 'config.json → gateways.imessage',
       action: 'convert',
       conflict: false,
-      note: `Allowed senders: ${handles.length ? handles.join(', ') : 'none found — add them after import'} · ${env.BLUEBUBBLES_SERVER_URL || env.BLUEBUBBLES_PASSWORD ? 'via BlueBubbles' : 'via Messages.app (needs Full Disk Access)'} · imported disabled until cutover`
+      note: `Only your number is answered · ${env.BLUEBUBBLES_SERVER_URL || env.BLUEBUBBLES_PASSWORD ? 'via BlueBubbles' : 'via Messages.app (needs Full Disk Access)'} · imported disabled until cutover`
     })
   }
 
@@ -365,7 +356,7 @@ export async function applyMigration(home: string, itemIds: string[], actor: 'us
   const selected = plan.items.filter((i) => itemIds.includes(i.id) && i.action !== 'skip')
   const backupDir = join(paths.backups, `pre-hermes-${new Date().toISOString().replace(/[:.]/g, '-')}`)
   mkdirSync(backupDir, { recursive: true })
-  for (const f of [paths.config, paths.safeguards, paths.schedules, paths.mcp, paths.env, paths.soul]) if (existsSync(f)) cpSync(f, join(backupDir, f.split('/').pop()!))
+  for (const f of [paths.config, paths.schedules, paths.mcp, paths.env, paths.soul]) if (existsSync(f)) cpSync(f, join(backupDir, f.split('/').pop()!))
   if (existsSync(paths.memories)) cpSync(paths.memories, join(backupDir, 'memories'), { recursive: true })
   await getDb().backup(join(backupDir, 'harness.db'))
 
@@ -400,21 +391,11 @@ export async function applyMigration(home: string, itemIds: string[], actor: 'us
           break
         }
         case 'gateway': {
-          const list = (...keys: string[]) =>
-            keys
-              .map((k) => env[k])
-              .filter(Boolean)
-              .flatMap((v) => v.split(/[,\s]+/))
-              .filter(Boolean)
           if (item.id === 'gateway:slack') {
-            nextConfig = configSchema.parse(deepMerge(nextConfig, { gateways: { slack: { enabled: false, allowedUsers: list('SLACK_ALLOWED_USERS', 'SLACK_ALLOWED_USER_IDS') } } })) as typeof nextConfig
+            nextConfig = configSchema.parse(deepMerge(nextConfig, { gateways: { slack: { enabled: false } } })) as typeof nextConfig
           } else {
-            const imConfig = (config.imessage ?? (config.platforms as Record<string, unknown> | undefined)?.imessage) as Record<string, unknown> | undefined
-            const handles = [...list(...Object.keys(env).filter((k) => /(IMESSAGE|BLUEBUBBLES).*ALLOWED/i.test(k))), ...((imConfig?.allowed_users as string[] | undefined) ?? [])]
             const backend = env.BLUEBUBBLES_SERVER_URL || env.BLUEBUBBLES_PASSWORD ? 'bluebubbles' : 'messages'
-            nextConfig = configSchema.parse(
-              deepMerge(nextConfig, { gateways: { imessage: { enabled: false, backend, allowedHandles: Array.from(new Set([...nextConfig.gateways.imessage.allowedHandles, ...handles])) } } })
-            ) as typeof nextConfig
+            nextConfig = configSchema.parse(deepMerge(nextConfig, { gateways: { imessage: { enabled: false, backend } } })) as typeof nextConfig
           }
           break
         }

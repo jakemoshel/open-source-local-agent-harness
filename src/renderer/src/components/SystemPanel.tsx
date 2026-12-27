@@ -15,11 +15,16 @@ export function PermissionsCard() {
     <Card>
       <CardHeader
         title="Permissions"
-        description="Agents inherit what you grant Jarvis."
+        description="Grant the current app, then verify its native driver separately."
         actions={
+          <>
+          <Button size="sm" onClick={() => act(() => call('permissions_request', { calendar: true, automation: true }), 'Permission requests finished; approve macOS dialogs').then(() => reload())}>
+            Request setup
+          </Button>
           <Button size="sm" icon={<RefreshCw className="size-3.5" />} onClick={() => void reload()}>
             Recheck
           </Button>
+          </>
         }
       />
       <div className="divide-y divide-line text-[13px]">
@@ -34,10 +39,10 @@ export function PermissionsCard() {
           </Button>
         </div>
         <div className="flex items-center gap-3 px-4 py-3">
-          <ShieldCheck className="size-4 text-fg-3" />
+          <ShieldX className="size-4 text-fg-3" />
           <div className="flex-1">
             <div className="font-medium">Automation</div>
-            <div className="text-xs text-fg-3">Controlling other apps.</div>
+            <div className="text-xs text-fg-3">Per-app approval; not verified by this status check.</div>
           </div>
           <Button size="sm" onClick={() => open('automation')}>
             Open

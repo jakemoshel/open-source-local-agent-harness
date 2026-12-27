@@ -1,0 +1,3 @@
+Source: https://github.com/NousResearch/hermes-agent/blob/1fd18277267152893a8a24792b79213e7ca3f899/agent/background_review.py
+
+The skill-review prompt is copied verbatim under the MIT license. Native adaptation in src/main/hermes-review.ts maps tool names and enforces Jarvis pin protections and Markdown-only supporting files. Trigger mirrors tool-iteration nudging in agent/turn_finalizer.py (default 10), not task-count batching or cooldown. Reviews route through the configured small RSI model; harness findings enter the existing assessed, tested self-repair pipeline. No personal-memory writes from skill reviews.

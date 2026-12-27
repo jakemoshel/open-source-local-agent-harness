@@ -1,0 +1,142 @@
+@font-face {
+  font-family: 'Geist';
+  src: url('./assets/Geist-Variable.woff2') format('woff2');
+  font-weight: 100 900;
+  font-display: block;
+}
+
+:root {
+  --font-sans: 'Geist', ui-sans-serif, system-ui, sans-serif;
+  color-scheme: dark;
+}
+
+*, *::before, *::after {
+  box-sizing: border-box;
+}
+
+html, body, #root {
+  height: 100%;
+}
+
+body {
+  margin: 0;
+  background: #151619;
+  color: #f2f0ec;
+  font-family: var(--font-sans);
+  font-size: 14px;
+  -webkit-font-smoothing: antialiased;
+  user-select: none;
+}
+
+h1, p {
+  margin: 0;
+}
+
+button, input {
+  font: inherit;
+  color: inherit;
+  background: transparent;
+  border: 0;
+  padding: 0;
+}
+
+input {
+  user-select: text;
+}
+
+::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+::-webkit-scrollbar-thumb {
+  background: #56575f;
+  border: 3px solid transparent;
+  background-clip: content-box;
+  border-radius: 99px;
+}
+
+/* Dark utility panel. Bronze marks actions, mint live work, and rose failures. */
+.quick-panel {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  color-scheme: dark;
+  background: #151619;
+  color: #f2f0ec;
+  font: 14px/1.5 var(--font-sans);
+}
+.quick-header, .quick-footer {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 20px;
+  border-bottom: 1px solid #303136;
+}
+.quick-header h1 {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-right: auto;
+  font-size: 16px;
+  font-weight: 650;
+}
+.quick-header h1 svg { color: #ebbd83; }
+.quick-panel button { cursor: pointer; }
+.quick-panel button:disabled { cursor: default; opacity: .45; }
+.quick-panel :is(button, input):focus-visible { outline: 2px solid #ebbd83; outline-offset: 2px; }
+.quick-desktop, .quick-icon, .quick-send {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 32px;
+  padding-inline: 8px;
+  border-radius: 7px;
+}
+.quick-desktop, .quick-icon { color: #c6c3bd; }
+.quick-desktop:hover, .quick-icon:hover, .quick-run:hover { background: #25262b; color: #fff; }
+.quick-form { padding: 18px 20px 12px; }
+.quick-form label { display: block; margin-bottom: 7px; font-weight: 600; }
+.quick-form p { margin-top: 6px; color: #a4dcc8; font-size: 12px; }
+.quick-form .quick-error { color: #ffadbb; }
+.quick-input {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px;
+  border: 1px solid #62636a;
+  border-radius: 10px;
+  background: #202126;
+}
+.quick-input input { flex: 1; min-width: 0; padding: 8px; }
+.quick-input input::placeholder { color: #bcb9b4; }
+.quick-send { min-width: 34px; background: #ebbd83; color: #211a13; }
+.quick-send:hover:not(:disabled) { background: #ffdaa8; }
+.quick-switch { display: flex; gap: 8px; padding: 4px 20px 12px; }
+.quick-switch button { padding: 5px 10px; border-radius: 7px; color: #c6c3bd; }
+.quick-switch button:hover, .quick-switch button[aria-pressed='true'] { background: #303136; color: #fff; }
+.quick-switch span { margin-left: 3px; font-variant-numeric: tabular-nums; }
+.quick-runs { min-height: 0; flex: 1; overflow: auto; padding: 0 20px; }
+.quick-empty { padding: 16px 0; color: #c6c3bd; }
+.quick-empty button { color: #ebbd83; text-decoration: underline; }
+.quick-run {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  padding: 10px 8px;
+  border-top: 1px solid #303136;
+  text-align: left;
+}
+.quick-run svg { flex: none; }
+.quick-run-text { flex: 1; min-width: 0; }
+.quick-run strong, .quick-run small { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.quick-run strong { font-weight: 600; }
+.quick-run small { color: #c6c3bd; font-size: 12px; }
+.quick-indicator { color: #a7a9b0; fill: currentColor; }
+.quick-indicator[data-status='running'], .quick-indicator[data-status='succeeded'] { color: #95d9c1; }
+.quick-indicator[data-status='awaiting_approval'] { color: #ebbd83; }
+.quick-indicator[data-status='failed'] { color: #ffadbb; }
+.quick-footer { border-bottom: 0; border-top: 1px solid #303136; color: #c6c3bd; font-size: 12px; }
+.quick-footer span { margin-left: auto; }
+.quick-footer kbd { color: #f2f0ec; margin-right: 4px; }

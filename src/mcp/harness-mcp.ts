@@ -1,11 +1,14 @@
 import { createConnection, type Socket } from 'node:net'
 import { createInterface } from 'node:readline'
+import { HARNESS_TOOL_DEFS } from '../shared/harness-tool-contract'
+import { LineFramer } from '../shared/jsonl'
 
 const SOCKET = process.env.JARVIS_SOCKET ?? ''
 const RUN_ID = process.env.JARVIS_RUN_ID
 const PROTOCOL = '2025-06-18'
 
 type Pending = { resolve: (v: unknown) => void; reject: (e: Error) => void }
+const RECONNECT = 'Open Jarvis on the host Mac and check that the run is active.'
 const pending = new Map<number, Pending>()
 let nextId = 1
 let sock: Socket | null = null
@@ -21,29 +24,25 @@ function connect(): Promise<Socket> {
 function open(): Promise<Socket> {
   return new Promise((resolve, reject) => {
     const s = createConnection(SOCKET)
-    let buf = ''
+    const framer = new LineFramer()
     s.setEncoding('utf8')
     s.on('connect', () => {
       sock = s
       resolve(s)
     })
     s.on('error', (err) => {
-      for (const p of pending.values()) p.reject(err)
+      for (const p of pending.values()) p.reject(new Error(`Jarvis disconnected before confirming the result. ${RECONNECT} Verify whether the action already happened before retrying.`))
       pending.clear()
       sock = null
-      reject(new Error(`Mac Mini Jarvis is not running (${err.message})`))
+      reject(new Error(`Cannot connect to Jarvis (${err.message}). ${RECONNECT} Then try again.`))
     })
     s.on('close', () => {
       sock = null
-      for (const p of pending.values()) p.reject(new Error('Jarvis disconnected before replying'))
+      for (const p of pending.values()) p.reject(new Error(`Jarvis disconnected before confirming the result. ${RECONNECT} Verify whether the action already happened before retrying.`))
       pending.clear()
     })
-    s.on('data', (chunk) => {
-      buf += chunk
-      let nl: number
-      while ((nl = buf.indexOf('\n')) >= 0) {
-        const line = buf.slice(0, nl)
-        buf = buf.slice(nl + 1)
+    s.on('data', (chunk: string) => {
+      for (const line of framer.push(chunk)) {
         let msg: { id: number; result?: unknown; error?: string }
         try { msg = JSON.parse(line) } catch { continue }
         const p = pending.get(msg.id)
@@ -82,16 +81,12 @@ async function onRequest(req: { id?: number | string; method: string; params?: R
         protocolVersion: (req.params?.protocolVersion as string) ?? PROTOCOL,
         capabilities: { tools: { listChanged: false } },
         serverInfo: { name: 'harness', version: '0.1.0' },
-        instructions: 'Inspect and change Mac Mini Jarvis itself. harness_ops lists operations; harness_call runs one.'
+        instructions: 'Inspect and change Jarvis itself. harness_ops lists operations; harness_call runs one.'
       })
     case 'ping':
       return reply({})
     case 'tools/list':
-      try {
-        return reply({ tools: await call('__tools') })
-      } catch (err) {
-        return fail(-32603, (err as Error).message)
-      }
+      return reply({ tools: HARNESS_TOOL_DEFS })
     case 'tools/call': {
       const name = String(req.params?.name ?? '')
       try {

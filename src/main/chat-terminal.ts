@@ -114,17 +114,23 @@ export async function runTerminalCommand(key: string, cmd: TerminalCommand): Pro
     if (!r.running) close(key)
     return format(r.output) + (r.running ? '' : '\n(shell exited; terminal mode ended)')
   }
-  const s = await shellFor(key, false)
-  touch(key, s)
   if (cmd.kind === 'run') audit('user', 'terminal', `Chat terminal ${key}: ${cmd.input.slice(0, 200)}`)
-  try {
-    const r = await sendToTerminal(s.id, cmd.kind === 'key' ? { keys: [cmd.key], waitMs: 2000 } : { input: cmd.input, waitMs: WAIT_MS })
-    s.cursor = r.cursor
-    if (!r.running) close(key)
-    return format(r.output, cmd.kind === 'run' ? cmd.input : undefined) + (r.running ? '' : '\n(shell exited; terminal mode ended)')
-  } catch (err) {
-    // A shell that died between messages: forget it so the next command opens a fresh one.
-    close(key)
-    throw err
+  const send = async (fresh: boolean) => {
+    const s = await shellFor(key, false)
+    touch(key, s)
+    try {
+      const r = await sendToTerminal(s.id, cmd.kind === 'key' ? { keys: [cmd.key], waitMs: 2000 } : { input: cmd.input, waitMs: WAIT_MS })
+      s.cursor = r.cursor
+      if (!r.running) close(key)
+      return format(r.output, cmd.kind === 'run' ? cmd.input : undefined) + (r.running ? '' : '\n(shell exited; terminal mode ended)')
+    } catch (err) {
+      // The shell died between messages (killed, closed elsewhere). Nothing was typed, so open a fresh one and send once.
+      const mode = s.mode
+      close(key)
+      if (fresh || !/has exited/.test((err as Error).message)) throw err
+      if (mode) (await shellFor(key, true)).mode = true
+      return send(true)
+    }
   }
+  return send(false)
 }

@@ -6,7 +6,7 @@ import { call, ea, useOp } from '@/lib/api'
 import { ClaudeMark, CodexMark } from '@/components/NewRun'
 import { Badge, Button, Card, CardHeader, Field, Input, NumberInput, PageHeader, Segmented, Switch } from '@/components/ui'
 import { useAction } from '@/components/toast'
-import { SubscriptionLogin, type LoginTarget } from '@/components/SubscriptionLogin'
+import { SubscriptionLogin } from '@/components/SubscriptionLogin'
 import { EffortSelect, ModelSelect } from '@/components/ModelPicker'
 import { RsiSettings } from '@/components/RsiSettings'
 import { cx } from '@/lib/cx'
@@ -20,9 +20,6 @@ export function Settings() {
   const [checking, setChecking] = useState(false)
   const [installing, setInstalling] = useState(false)
   const [signIn, setSignIn] = useState<'claude' | 'codex' | null>(null)
-  const selectedProfile = sessionStorage.getItem('jarvis-profile') || 'owner'
-  const { data: profiles } = useOp<LoginTarget[]>('profiles_list')
-  const loginTarget = profiles?.find((p) => p.id === selectedProfile) ?? null
   const act = useAction()
   if (!c || !config) return null
   const setP = <K extends 'claude' | 'codex'>(k: K, patch: Partial<HarnessConfig['providers'][K]>) => setC({ ...c, providers: { ...c.providers, [k]: { ...c.providers[k], ...patch } } })
@@ -41,13 +38,14 @@ export function Settings() {
         title="Settings"
       />
       <div className="space-y-6">
-        {selectedProfile === 'owner' && <Card>
+        <PhoneSettings />
+        <Card>
           <CardHeader title="Scheduled task notifications" description="Every completion appears on this Mac. Send a status to your iMessage too, including failures and runs with nothing new to report." />
           <div className="space-y-3 p-4">
             <div className="flex items-center gap-3"><span>iMessage me after every scheduled task</span><Switch checked={c.notifications?.scheduleCompletions !== false} onChange={enabled => setC({ ...c, notifications: { ...c.notifications, scheduleCompletions: enabled } })} /></div>
-            <Input value={c.notifications?.imessageTarget ?? ''} placeholder="Your owner-profile contact (default)" onChange={e => setC({ ...c, notifications: { scheduleCompletions: c.notifications?.scheduleCompletions !== false, imessageTarget: e.target.value } })} />
+            <Input value={c.notifications?.imessageTarget ?? ''} placeholder="Your phone number (default)" onChange={e => setC({ ...c, notifications: { scheduleCompletions: c.notifications?.scheduleCompletions !== false, imessageTarget: e.target.value } })} />
           </div>
-        </Card>}
+        </Card>
         <Card>
           <CardHeader
             title="Agents"
@@ -68,8 +66,8 @@ export function Settings() {
               </Button>
             </div>}
           />
-          {signIn && loginTarget && <div className="border-b border-line p-4">
-            <SubscriptionLogin profile={loginTarget} provider={signIn} onClose={() => setSignIn(null)} onDone={(i) => { if (i.state === 'connected') void call<AuthStatus>('auth_status', { refresh: true }).then(setAuth) }} />
+          {signIn && <div className="border-b border-line p-4">
+            <SubscriptionLogin provider={signIn} onClose={() => setSignIn(null)} onDone={(i) => { if (i.state === 'connected') void call<AuthStatus>('auth_status', { refresh: true }).then(setAuth) }} />
           </div>}
           <div className="divide-y divide-line">
             <div className="grid grid-cols-[220px_1fr] gap-6 p-4">
@@ -156,12 +154,12 @@ export function Settings() {
           </div>
         </Card>
 
-        {selectedProfile === 'owner' && <RsiSettings value={c.selfRepair} onChange={selfRepair => setC({ ...c, selfRepair })} />}
+        <RsiSettings value={c.selfRepair} onChange={selfRepair => setC({ ...c, selfRepair })} />
 
         <Card>
           <CardHeader
             title="Learning"
-            description="Skill and harness lessons use the small RSI model. One-off tool failures qualify for review."
+            description="Hermes-style skill and harness reviews use the small RSI model after accumulated tool rounds."
             actions={
               <Button size="sm" onClick={() => act(() => call('learning_curate_now'), 'Curation run started')}>
                 Curate
@@ -173,17 +171,20 @@ export function Settings() {
               <label className="flex items-center gap-3 text-[13px]">
                 <Switch checked={c.learning.reflect} onChange={(v) => setC({ ...c, learning: { ...c.learning, reflect: v } })} /> Reflect after tasks
               </label>
-              <Field label="Minimum">
+              <Field label="Tool rounds between reviews (0 disables)">
                 <div className="flex items-center gap-2">
-                  <NumberInput min={0} className="w-20" value={c.learning.minToolCalls} onChange={(n) => setC({ ...c, learning: { ...c.learning, minToolCalls: n } })} />
-                  <span className="text-[13px] text-fg-2">tool calls</span>
+                  <NumberInput min={0} max={1000} className="w-20" value={c.learning.skillNudgeInterval} onChange={(n) => setC({ ...c, learning: { ...c.learning, skillNudgeInterval: n } })} />
+                  <span className="text-[13px] text-fg-2">per conversation; no cooldown</span>
                 </div>
               </Field>
-              <Field label="User tasks between reviews">
-                <NumberInput min={5} max={100} value={c.learning.minTasksBetween} onChange={(n) => setC({ ...c, learning: { ...c.learning, minTasksBetween: n } })} />
+              <Field label="Friction threshold for immediate review (0 = always)">
+                <div className="flex items-center gap-2">
+                  <NumberInput min={0} max={100} className="w-20" value={c.learning.reflectFrictionThreshold ?? 1} onChange={(n) => setC({ ...c, learning: { ...c.learning, reflectFrictionThreshold: n } })} />
+                  <span className="text-[13px] text-fg-2">clean tasks batch daily</span>
+                </div>
               </Field>
-              <Field label="Review cooldown (hours)">
-                <NumberInput min={0} max={168} value={c.learning.cooldownHours} onChange={(n) => setC({ ...c, learning: { ...c.learning, cooldownHours: n } })} />
+              <Field label="Daily clean-task batch schedule">
+                <Input mono value={c.learning.reflectBatchCron ?? '45 3 * * *'} onChange={(e) => setC({ ...c, learning: { ...c.learning, reflectBatchCron: e.target.value } })} />
               </Field>
 
             </div>
@@ -224,9 +225,6 @@ export function Settings() {
               <Switch checked={c.ui.launchAtLogin} disabled={c.ui.keepAlive} onChange={(v) => setC({ ...c, ui: { ...c.ui, launchAtLogin: v } })} /> Login item (if the above is off)
             </label>
             <label className="flex items-center gap-3 text-[13px]">
-              <Switch checked={c.ui.keepRunningInTray} onChange={(v) => setC({ ...c, ui: { ...c.ui, keepRunningInTray: v } })} /> Keep running when closed
-            </label>
-            <label className="flex items-center gap-3 text-[13px]">
               <Switch checked={c.update.auto} onChange={(v) => setC({ ...c, update: { ...c.update, auto: v } })} /> Auto-update
             </label>
           </div>
@@ -256,4 +254,15 @@ export function Settings() {
       </div>
     </>
   )
+}
+
+function PhoneSettings() {
+  const [token, setToken] = useState('')
+  const act = useAction()
+  return <Card><CardHeader title="iPhone connection" description="Connect the Jarvis remote-control app over your private Tailscale network." />
+    <div className="space-y-3 p-4">
+      <Button onClick={async () => { const r = await act(() => call<{ token: string }>('phone_pair'), 'Pairing token created; previous token revoked'); if (r) setToken(r.token) }}>Create / rotate phone token</Button>
+      {token && <label className="block space-y-1"><span>Phone token</span><Input readOnly value={token} /></label>}
+      <p className="text-sm text-muted">Use the existing phone server URL. Doctor reports connection status.</p>
+    </div></Card>
 }

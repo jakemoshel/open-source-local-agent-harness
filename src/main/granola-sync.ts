@@ -1,16 +1,20 @@
 import { createHash } from 'node:crypto'
+import { performance } from 'node:perf_hooks'
 import { setTimeout as delay } from 'node:timers/promises'
 import { granolaConnection } from './config'
 import { kvGet, kvSet } from './db'
-import { isOwner, profileId } from './profile-context'
 import { archiveMeeting, listMeetings, readMeetingNotes, type MeetingInput } from './meetings'
 import { openGranola, type GranolaClient } from './granola-mcp'
 
 type Meeting = Pick<MeetingInput, 'id' | 'title' | 'date' | 'attendees'>
 type Obj = Record<string, unknown>
+type NoteOutcome = { summary: string } | { error: unknown }
+const GET_MEETINGS_BATCH_SIZE = 25
+const CALL_SPACING_MS = 650 // Below Granola's documented ~100 requests/minute.
+const BATCH_SPLIT_ERROR = /truncated|exceeds (?:the import limit|maximum.{0,30}tokens|.{0,30}(?:limit|size))|too (?:large|many)|max(?:imum)?\s*(?:of\s*)?\d*\s*(?:meeting|id|item|batch)|payload|413|request entity/i
 const object = (v: unknown): Obj | null => v && typeof v === 'object' && !Array.isArray(v) ? v as Obj : null
 const decode = (s: string) => s.replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&')
-const syncing = new Set<string>()
+let syncing = false
 
 function granolaPayload(reply: unknown): { text: string; data: unknown } {
   const r = object(reply)
@@ -70,6 +74,29 @@ export function granolaNotes(reply: unknown, meeting: Meeting): string {
   return match[0]
 }
 
+function parseBatchNotes(reply: unknown): Map<string, string> {
+  const { text, data } = granolaPayload(reply)
+  const out = new Map<string, string>()
+  const obj = object(data)
+  const items = Array.isArray(data) ? data : Array.isArray(obj?.meetings) ? obj.meetings : obj ? [obj] : []
+  if (items.length) {
+    for (const raw of items) {
+      const m = object(raw)
+      const id = typeof m?.id === 'string' ? m.id : typeof m?.meeting_id === 'string' ? m.meeting_id : null
+      if (!id) continue
+      for (const key of ['enhanced_notes', 'summarized_notes', 'summary', 'notes']) {
+        if (typeof m![key] === 'string' && (m![key] as string).trim()) { out.set(id, m![key] as string); break }
+      }
+    }
+    return out
+  }
+  for (const match of text.matchAll(/<meeting\b([^>]*)>([\s\S]*?)<\/meeting>/g)) {
+    const idMatch = /\bid="([^"]*)"/.exec(match[1])
+    if (idMatch && match[2].trim()) out.set(decode(idMatch[1]), match[0])
+  }
+  return out
+}
+
 function transcript(reply: unknown, id: string): string {
   const { text, data } = granolaPayload(reply)
   const obj = object(data)
@@ -80,7 +107,7 @@ function transcript(reply: unknown, id: string): string {
   return text
 }
 
-/** Sequential imports retain only one meeting's notes/transcript, never a chat history. */
+/** Batched note imports retain only one batch's notes at a time, never a chat history. */
 export async function importGranola(client: GranolaClient, signal: AbortSignal, now = Date.now()) {
   const key = 'granola:sync:last-success'
   const last = kvGet<number>(key)
@@ -91,49 +118,165 @@ export async function importGranola(client: GranolaClient, signal: AbortSignal, 
   let cursor: string | undefined
   let imported = 0, unchanged = 0, withTranscript = 0, unavailableTranscripts = 0
   let transcriptAvailable: boolean | undefined
+  let nextCallAt = 0
   const call = async (tool: string, args: Obj) => {
     signal.throwIfAborted()
-    const result = await client.call(tool, args)
-    await delay(650, undefined, { signal }) // Below Granola's documented ~100 requests/minute.
-    return result
+    const wait = nextCallAt - performance.now()
+    if (wait > 0) await delay(wait, undefined, { signal })
+    signal.throwIfAborted()
+    nextCallAt = performance.now() + CALL_SPACING_MS
+    return client.call(tool, args)
   }
+
+  let watermark = last ?? 0
+  let order: 'unknown' | 'asc' | 'desc' = 'unknown'
+  let prevListedMs: number | null = null
+  let lastCompletedMs: number | null = null
+  const parseDateMs = (date: string): number | null => {
+    const ms = Date.parse(date)
+    return Number.isFinite(ms) ? ms : null
+  }
+  const advanceWatermark = (ms: number | null) => {
+    if (order !== 'asc' || ms === null) return
+    const candidate = Math.min(ms, now)
+    if (candidate > watermark) {
+      watermark = candidate
+      kvSet(key, watermark)
+    }
+  }
+
+  const fetchNotesBatch = async (batch: Meeting[]): Promise<Map<string, NoteOutcome>> => {
+    if (batch.length === 1) {
+      const [meeting] = batch
+      try {
+        const summary = granolaNotes(await call('get_meetings', { meeting_ids: [meeting.id] }), meeting)
+        return new Map([[meeting.id, { summary }]])
+      } catch (error) {
+        signal.throwIfAborted()
+        return new Map([[meeting.id, { error }]])
+      }
+    }
+    let parsed: Map<string, string>
+    try {
+      parsed = parseBatchNotes(await call('get_meetings', { meeting_ids: batch.map(m => m.id) }))
+    } catch (error) {
+      signal.throwIfAborted()
+      if (!BATCH_SPLIT_ERROR.test(String(error))) throw error
+      const mid = Math.ceil(batch.length / 2)
+      const left = await fetchNotesBatch(batch.slice(0, mid))
+      if (Array.from(left.values()).some(outcome => 'error' in outcome)) return left
+      const right = await fetchNotesBatch(batch.slice(mid))
+      for (const [id, outcome] of right) left.set(id, outcome)
+      return left
+    }
+    const results = new Map<string, NoteOutcome>()
+    const missing: Meeting[] = []
+    for (const meeting of batch) {
+      const summary = parsed.get(meeting.id)
+      if (summary !== undefined) results.set(meeting.id, { summary })
+      else missing.push(meeting)
+    }
+    if (!missing.length) return results
+    // If the server returned a smaller cap of meetings, recurse on the remainder while it shrinks;
+    // for small partial failures or empty responses, retry each missing meeting individually.
+    if (results.size > 0 && missing.length > 3) {
+      const rest = await fetchNotesBatch(missing)
+      for (const [id, outcome] of rest) results.set(id, outcome)
+      return results
+    }
+    for (const meeting of missing) {
+      try {
+        const summary = granolaNotes(await call('get_meetings', { meeting_ids: [meeting.id] }), meeting)
+        results.set(meeting.id, { summary })
+      } catch (error) {
+        signal.throwIfAborted()
+        results.set(meeting.id, { error })
+        break
+      }
+    }
+    return results
+  }
+
+  const processBatch = async (batch: Meeting[]) => {
+    if (!batch.length) return
+    const notes = await fetchNotesBatch(batch)
+    try {
+      for (const meeting of batch) {
+        const outcome = notes.get(meeting.id)
+        if (!outcome) throw new Error('Granola returned no summary text for this meeting')
+        if ('error' in outcome) throw outcome.error
+        const { summary } = outcome
+        const known = existing.get(meeting.id)
+        const old = known ? readMeetingNotes(meeting.id, known) : null
+        let raw: string | undefined
+        if (transcriptAvailable && old?.transcriptStatus !== 'available') {
+          try { raw = transcript(await call('get_meeting_transcript', { meeting_id: meeting.id }), meeting.id) }
+          catch (error) {
+            if (!/paid plan|upgrade|transcripts? (?:is |are )?(?:unavailable|not available|not found)|no transcript|tool.*not supported/i.test(String(error))) throw error
+            unavailableTranscripts++
+          }
+        }
+        if (raw || old?.transcriptStatus === 'available') withTranscript++
+        // The archive stores trimmed titles; compare the same way or every sync rewrites the meeting.
+        const same = old && old.summary === summary && old.title === meeting.title.trim() && old.date === meeting.date && JSON.stringify(old.attendees) === JSON.stringify(meeting.attendees ?? []) && !raw
+        signal.throwIfAborted()
+        if (same) unchanged++
+        else { archiveMeeting({ ...meeting, summary, transcript: raw }, known ?? null); imported++ }
+        lastCompletedMs = parseDateMs(meeting.date)
+      }
+      advanceWatermark(lastCompletedMs)
+    } catch (error) {
+      advanceWatermark(lastCompletedMs)
+      throw error
+    }
+  }
+
   do {
     const page = granolaList(await call('list_meetings', { ...range, ...(cursor ? { cursor } : {}) }))
     if (transcriptAvailable === undefined && page.meetings.length) transcriptAvailable = await client.hasTool('get_meeting_transcript')
+    if (order !== 'desc') {
+      for (const m of page.meetings) {
+        const ms = parseDateMs(m.date)
+        if (ms === null || (prevListedMs !== null && ms < prevListedMs)) {
+          // A later page revealed an older or unparseable date; roll back any incremental watermark from this run.
+          if (watermark > (last ?? 0)) {
+            watermark = last ?? 0
+            kvSet(key, last)
+          }
+          order = 'desc'
+          break
+        }
+        if (prevListedMs !== null && ms > prevListedMs && order === 'unknown') order = 'asc'
+        prevListedMs = ms
+      }
+    }
+    let batch: Meeting[] = []
     for (const meeting of page.meetings) {
       if (seen.has(meeting.id)) continue
-      if (seen.size >= 2000) throw new Error('Granola import exceeded its 2000-meeting safety limit; the sync watermark was preserved')
-      seen.add(meeting.id)
-      const summary = granolaNotes(await call('get_meetings', { meeting_ids: [meeting.id] }), meeting)
-      const known = existing.get(meeting.id)
-      const old = known ? readMeetingNotes(meeting.id, known) : null
-      let raw: string | undefined
-      if (transcriptAvailable && old?.transcriptStatus !== 'available') {
-        try { raw = transcript(await call('get_meeting_transcript', { meeting_id: meeting.id }), meeting.id) }
-        catch (error) {
-          if (!/paid plan|upgrade|transcripts? (?:is |are )?(?:unavailable|not available|not found)|no transcript|tool.*not supported/i.test(String(error))) throw error
-          unavailableTranscripts++
-        }
+      if (seen.size >= 2000) {
+        await processBatch(batch)
+        throw new Error(watermark > (last ?? 0)
+          ? 'Granola import exceeded its 2000-meeting safety limit; resume sync to continue'
+          : 'Granola import exceeded its 2000-meeting safety limit; the sync watermark was preserved')
       }
-      if (raw || old?.transcriptStatus === 'available') withTranscript++
-      // The archive stores trimmed titles; compare the same way or every sync rewrites the meeting.
-      const same = old && old.summary === summary && old.title === meeting.title.trim() && old.date === meeting.date && JSON.stringify(old.attendees) === JSON.stringify(meeting.attendees ?? []) && !raw
-      signal.throwIfAborted()
-      if (same) unchanged++
-      else { archiveMeeting({ ...meeting, summary, transcript: raw }, known ?? null); imported++ }
+      seen.add(meeting.id)
+      batch.push(meeting)
+      if (batch.length >= GET_MEETINGS_BATCH_SIZE) {
+        await processBatch(batch)
+        batch = []
+      }
     }
+    await processBatch(batch)
     cursor = page.cursor
     if (cursor) { if (cursors.has(cursor)) throw new Error('Granola repeated a pagination cursor'); cursors.add(cursor) }
   } while (cursor)
-  kvSet(key, now) // A failed/partial import never advances the watermark.
+  kvSet(key, now)
   return { imported, unchanged, withTranscript, unavailableTranscripts, modelTokens: 0 }
 }
 
 export async function syncGranola(signal: AbortSignal) {
-  if (!isOwner()) throw new Error('Granola connections are only available to the owner')
-  const profile = profileId()
-  if (syncing.has(profile)) throw new Error('A Granola sync is already in progress')
-  syncing.add(profile)
+  if (syncing) throw new Error('A Granola sync is already in progress')
+  syncing = true
   try {
     const connected = granolaConnection(true)
     if (!connected) throw new Error('Direct Granola sync needs a Granola MCP connection enabled for Claude Code')
@@ -143,5 +286,5 @@ export async function syncGranola(signal: AbortSignal) {
     if (kvGet<string>('granola:sync:connection') !== connection) { kvSet('granola:sync:last-success', null); kvSet('granola:sync:connection', connection) }
     const client = await openGranola(name, entry, signal)
     try { return await importGranola(client, signal) } finally { client.close() }
-  } finally { syncing.delete(profile) }
+  } finally { syncing = false }
 }

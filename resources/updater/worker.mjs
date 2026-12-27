@@ -23,7 +23,9 @@ export async function execute(job, overrides = {}) {
   const dir = job.directory
   const stateFile = join(dir, 'state.json')
   const staged = `${job.target}.updating-${job.id}`
-  const previous = `${job.target}.previous-${job.id}`
+  // Keep rollback bundles out of Applications. Resume pre-migration transactions too.
+  const legacyPrevious = `${job.target}.previous-${job.id}`
+  const previous = existsSync(legacyPrevious) ? legacyPrevious : join(dir, 'previous.app')
   const failed = `${job.target}.failed-${job.id}`
   const checkout = join(dir, 'source')
   const healthFile = join(dir, 'health.json')
@@ -32,14 +34,21 @@ export async function execute(job, overrides = {}) {
   const api = {
     sleep, alive,
     run: async (cmd, args, cwd = dir, timeout = 20 * 60000) => {
-      const { stdout } = await command(cmd, args, { cwd, env: { ...job.environment, CI: '1', GIT_TERMINAL_PROMPT: '0', CSC_IDENTITY_AUTO_DISCOVERY: 'false', JARVIS_BUILD_COMMIT: job.commit, JARVIS_SOURCE_DIR: job.source }, timeout, maxBuffer: 8 * 1024 ** 2 })
-      return stdout.trim()
+      const { stdout, stderr } = await command(cmd, args, { cwd, env: { ...job.environment, CI: '1', GIT_TERMINAL_PROMPT: '0', CSC_IDENTITY_AUTO_DISCOVERY: 'false', JARVIS_BUILD_COMMIT: job.commit, JARVIS_SOURCE_DIR: job.source }, timeout, maxBuffer: 8 * 1024 ** 2 })
+      return (cmd === '/usr/bin/codesign' && args.includes('-r-') ? `${stdout}\n${stderr}` : stdout).trim()
     },
     ...overrides
   }
   const set = (phase, message) => {
     state = { ...state, jobId: job.id, commit: job.commit, phase, message, workerPid: process.pid, updatedAt: Date.now() }
     atomic(stateFile, state)
+  }
+  const verifyIdentity = async bundle => {
+    const output = await api.run('/usr/bin/codesign', ['-d', '-r-', job.target])
+    const requirement = output.match(/^designated => (.+)$/m)?.[1]
+    if (!requirement || /\bcdhash\b/.test(requirement) || !/\bcertificate\b/.test(requirement)) throw new Error('Installed app lacks a stable signing requirement; explicit signing migration is required before updating')
+    // Test the actual requirement, not a certificate name or a successful codesign exit.
+    await api.run('/usr/bin/codesign', ['--verify', '--deep', '-R', `=${requirement}`, bundle])
   }
   const start = () => api.run('/bin/bash', [join(dir, 'start.sh'), job.target, (read(join(dir, 'handoff.json'))?.reopen ?? job.reopen) ? '1' : '0'], dir, 30000)
   const stop = async () => {
@@ -67,10 +76,15 @@ export async function execute(job, overrides = {}) {
   }
   const succeed = () => {
     set('succeeded', `Updated to ${job.commit.slice(0, 7)}`)
-    // Keep only this job's previous bundle for manual rollback.
-    const base = basename(job.target), keep = new Set([basename(previous)])
+    // Migrate an interrupted older worker's backup after health is verified.
+    if (previous === legacyPrevious && existsSync(previous)) renameSync(previous, join(dir, 'previous.app'))
+    const base = basename(job.target)
     for (const name of readdirSync(dirname(job.target))) {
-      if (!keep.has(name) && (name.startsWith(`${base}.previous-`) || name.startsWith(`${base}.failed-`) || name.startsWith(`${base}.updating-`))) rmSync(join(dirname(job.target), name), { recursive: true, force: true })
+      if (name.startsWith(`${base}.previous-`) || name.startsWith(`${base}.failed-`) || name.startsWith(`${base}.updating-`)) rmSync(join(dirname(job.target), name), { recursive: true, force: true })
+    }
+    // Retain one manual rollback, not one full app per historical job.
+    for (const name of readdirSync(dirname(dir))) {
+      if (name !== basename(dir) && /^[a-f0-9-]{36}$/.test(name)) rmSync(join(dirname(dir), name, 'previous.app'), { recursive: true, force: true })
     }
     rmSync(checkout, { recursive: true, force: true })
   }
@@ -113,16 +127,19 @@ export async function execute(job, overrides = {}) {
       const built = join(checkout, 'dist/mac-arm64', `${job.appName}.app`)
       if (!existsSync(join(built, 'Contents/MacOS', job.appName))) throw new Error('Build did not produce the expected application')
       if (!job.signingIdentity) {
+        if (!job.localSigning) throw new Error('Update requires a stable signing identity; refusing ad-hoc fallback')
         await api.run('/usr/bin/xattr', ['-cr', built])
-        const sign = job.localSigning ? ['--sign', job.localSigning.hash, '--keychain', job.localSigning.keychain] : ['--sign', '-']
+        const sign = ['--sign', job.localSigning.hash, '--keychain', job.localSigning.keychain]
         await api.run('/usr/bin/codesign', ['--force', '--deep', ...sign, built])
       }
       await api.run('/usr/bin/codesign', ['--verify', '--deep', built])
+      await verifyIdentity(built)
       set('building', 'Checking packaged dependencies with the packaged runtime')
       await api.run('/usr/bin/env', ['ELECTRON_RUN_AS_NODE=1', join(built, 'Contents/MacOS', job.appName), join(built, 'Contents/Resources/updater/probe.cjs')], dir, 60000)
       rmSync(staged, { recursive: true, force: true })
       await api.run('/usr/bin/ditto', [built, staged])
       await api.run('/usr/bin/codesign', ['--verify', '--deep', staged])
+      await verifyIdentity(staged)
       set('ready', 'Build ready; waiting for Jarvis to finish active work')
     }
     let handoff
@@ -132,6 +149,8 @@ export async function execute(job, overrides = {}) {
       if (handoff?.jobId === job.id && handoff.commit === job.commit && Number.isInteger(handoff.pid) && handoff.pid > 0 && (api.alive(handoff.pid) || Date.now() - (handoff.at ?? 0) < 60000)) break
       await api.sleep(1000)
     }
+    // Also protects a resumed ready job and an app replaced while the build was running.
+    await verifyIdentity(staged)
     // Handoff is issued only after runs and deliveries have drained. Unload
     // KeepAlive before waiting so it cannot race us by relaunching the old app.
     await api.run('/bin/launchctl', ['bootout', `gui/${job.uid}/${job.serviceLabel}`], dir, 15000).catch(() => undefined)

@@ -10,14 +10,14 @@ test('Granola Slack post becomes one meeting record keyed by thread', async () =
     channel: 'C1', ts: '1790900000.000100', bot_id: 'B1', text: 'fallback',
     blocks: [
       { type: 'header', text: { type: 'plain_text', text: 'Pilot sync with Acme' } },
-      { type: 'section', text: { type: 'mrkdwn', text: '*Action items*\n• Owner sends pricing by Fri' } },
+      { type: 'section', text: { type: 'mrkdwn', text: '*Action items*\n• Alex sends pricing by Fri' } },
       { type: 'context', elements: [{ type: 'mrkdwn', text: '<https://notes.granola.ai/d/1234abcd-0000-4000-8000-0123456789ab|Open in Granola>' }] }
     ]
   }
   const m = s.slackNoteToMeeting(post)
   assert.equal(m.id, 'slack:C1:1790900000.000100')
   assert.equal(m.title, 'Pilot sync with Acme')
-  assert.match(m.summary, /Owner sends pricing by Fri/)
+  assert.match(m.summary, /Alex sends pricing by Fri/)
   assert.match(m.summary, /notes\.granola\.ai/)
   assert.equal(m.date, new Date(1790900000000).toISOString())
   assert.equal(s.granolaNoteId(m.summary), '1234abcd-0000-4000-8000-0123456789ab')

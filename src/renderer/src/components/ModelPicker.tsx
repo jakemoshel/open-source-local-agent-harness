@@ -1,18 +1,42 @@
 import { useEffect, useState } from 'react'
 import type { ModelOption, ProviderId } from '@shared/types'
-import { useOp } from '@/lib/api'
+import { call, useBus } from '@/lib/api'
 import { cx } from '@/lib/cx'
 import { Input, Select } from './ui'
 
 const CUSTOM = '__custom__'
 const EFFORT_LABELS: Record<string, string> = { minimal: 'Minimal', low: 'Low', medium: 'Medium', high: 'High', xhigh: 'Extra high', max: 'Max', ultra: 'Ultra' }
 const ORDER = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']
+const EMPTY_MODELS: ModelOption[] = []
+const modelCache = new Map<ProviderId, { models: ModelOption[]; live: boolean }>()
 export const effortLabel = (e: string) => EFFORT_LABELS[e] ?? e
 
-/** The subscription's models for a provider, as the CLI reports them for the current profile. */
-function useModels(provider: ProviderId): ModelOption[] {
-  const { data } = useOp<{ models: ModelOption[]; live: boolean }>('models_list', { provider })
-  return data?.models ?? []
+/** The subscription's models for a provider, as the CLI reports them. */
+function useModels(provider: ProviderId): { models: ModelOption[]; live: boolean } {
+  const [catalog, setCatalog] = useState<{ provider: ProviderId; models: ModelOption[]; live: boolean } | null>(() => {
+    const cached = modelCache.get(provider)
+    return cached ? { provider, ...cached } : null
+  })
+  useEffect(() => {
+    let current = true
+    const cached = modelCache.get(provider)
+    if (cached) setCatalog({ provider, ...cached })
+    void call<{ models: ModelOption[]; live?: boolean }>('models_list', { provider }).then(({ models, live }) => {
+      const entry = { models, live: live ?? true }
+      modelCache.set(provider, entry)
+      if (current) setCatalog({ provider, ...entry })
+    }).catch(() => undefined)
+    return () => { current = false }
+  }, [provider])
+  useBus(['models:updated'], (_channel, payload) => {
+    const update = payload as { provider?: ProviderId; models?: ModelOption[]; live?: boolean } | null
+    if (!update?.provider || !Array.isArray(update.models)) return
+    const entry = { models: update.models, live: update.live ?? true }
+    modelCache.set(update.provider, entry)
+    if (update.provider === provider) setCatalog({ provider, ...entry })
+  })
+  // Never validate a newly restored effort against the previous provider's catalog.
+  return catalog?.provider === provider ? { models: catalog.models, live: catalog.live } : { models: EMPTY_MODELS, live: false }
 }
 
 /** Efforts the chosen model supports. With no model chosen, every effort some model offers. */
@@ -31,11 +55,11 @@ const compactClass = 'h-7 rounded-md bg-bg-2 px-1.5 text-xs text-fg outline-none
 export function ModelSelect({ provider, value, onChange, defaultLabel, compact, className }: {
   provider: ProviderId; value: string; onChange: (v: string) => void; defaultLabel: string; compact?: boolean; className?: string
 }) {
-  const models = useModels(provider)
+  const { models } = useModels(provider)
   const known = !value || models.some((m) => m.id === value)
   const [custom, setCustom] = useState(!known)
   // A saved custom ID stays visible once the list loads; switching provider resets it.
-  useEffect(() => { setCustom(!!value && models.length > 0 && !models.some((m) => m.id === value)) }, [provider, models.length])
+  useEffect(() => { setCustom(!!value && !models.some((m) => m.id === value)) }, [provider, value, models])
   const select = (
     <Select
       aria-label="Model"
@@ -74,9 +98,9 @@ export function ModelSelect({ provider, value, onChange, defaultLabel, compact, 
 export function EffortSelect({ provider, model, value, onChange, defaultLabel, compact, className }: {
   provider: ProviderId; model: string; value: string; onChange: (v: string) => void; defaultLabel: string; compact?: boolean; className?: string
 }) {
-  const models = useModels(provider)
+  const { models, live } = useModels(provider)
   const efforts = effortsFor(models, model)
-  useEffect(() => { if (value && models.length && !efforts.includes(value)) onChange('') }, [model, models.length])
+  useEffect(() => { if (value && live && models.length && !efforts.includes(value)) onChange('') }, [provider, model, value, models, live, onChange])
   const unsupported = models.length > 0 && efforts.length === 0
   const options = <>
     <option value="">{unsupported ? 'Not adjustable' : defaultLabel}</option>

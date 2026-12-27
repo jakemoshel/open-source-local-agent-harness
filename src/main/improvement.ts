@@ -4,14 +4,13 @@ import { bus } from './bus'
 import type { Fault } from './faults'
 import { writeAtomic } from './memory'
 import { paths } from './paths'
-import { isOwner, OWNER_ID, withProfile } from './profile-context'
 
 /**
  * Self-improvement memory: what Jarvis has learned about improving itself, kept apart from personal memory.
- *   memories/self-improvement/harness/  the harness's own code (owner only; the code is shared by every profile)
+ *   memories/self-improvement/harness/  the harness's own code
  *     LESSONS.md                        dated lessons about harness behaviour and past repairs
  *     faults/<fingerprint>.md           one page per fault that was reported, repaired, shipped or ignored
- *   memories/self-improvement/skills/   procedures and skills (per profile)
+ *   memories/self-improvement/skills/   procedures and skills
  *     LESSONS.md                        dated lessons behind skill changes, so curation sees the history
  */
 
@@ -19,13 +18,8 @@ export type Area = 'harness' | 'skills'
 export const LESSONS_LIMIT = 8000
 const FILE = /^(?:faults\/)?[\w.-]{1,80}\.md$/
 
-export function improvementRoot(area: Area): string {
-  if (area === 'harness') return withProfile(OWNER_ID, () => join(paths.memories, 'self-improvement', 'harness'))
-  return join(paths.memories, 'self-improvement', 'skills')
-}
-
-function assertArea(area: Area): void {
-  if (area === 'harness' && !isOwner()) throw new Error('Harness self-improvement memory is only available to the owner’s agent')
+function improvementRoot(area: Area): string {
+  return join(paths.memories, 'self-improvement', area)
 }
 
 function fileIn(area: Area, file: string): string {
@@ -37,7 +31,7 @@ function fileIn(area: Area, file: string): string {
 }
 
 /** Keeps the newest entries within the limit; entries start with "## ". */
-export function boundLessons(text: string, limit = LESSONS_LIMIT): string {
+function boundLessons(text: string, limit = LESSONS_LIMIT): string {
   if (text.length <= limit) return text
   const [head, ...entries] = text.split(/\n(?=## )/)
   while (entries.length > 1 && [head, ...entries].join('\n').length > limit) entries.shift()
@@ -45,7 +39,6 @@ export function boundLessons(text: string, limit = LESSONS_LIMIT): string {
 }
 
 export function noteLesson(area: Area, title: string, text: string, now = new Date()): { file: string; chars: number } {
-  assertArea(area)
   const path = fileIn(area, 'LESSONS.md')
   mkdirSync(join(path, '..'), { recursive: true })
   const header = `# ${area === 'harness' ? 'Harness' : 'Skill'} lessons\n\nNewest last. Older entries are dropped past ${LESSONS_LIMIT} characters.\n`
@@ -57,13 +50,11 @@ export function noteLesson(area: Area, title: string, text: string, now = new Da
 }
 
 export function readImprovement(area: Area, file = 'LESSONS.md'): string {
-  assertArea(area)
   const path = fileIn(area, file)
   return existsSync(path) ? readFileSync(path, 'utf8') : ''
 }
 
 export function listImprovement(area: Area): string[] {
-  assertArea(area)
   const root = improvementRoot(area)
   if (!existsSync(root)) return []
   return (readdirSync(root, { recursive: true, withFileTypes: true }) as import('node:fs').Dirent[])
@@ -73,7 +64,7 @@ export function listImprovement(area: Area): string[] {
 }
 
 /** The readable page for one fault, rewritten when it is reported or its status changes. */
-export function faultPage(f: Fault): string {
+function faultPage(f: Fault): string {
   return [
     `# ${f.name}: ${f.message.slice(0, 160)}`,
     '',
@@ -94,8 +85,8 @@ export function faultPage(f: Fault): string {
   ].join('\n')
 }
 
-export function writeFaultPage(f: Fault): void {
-  const path = withProfile(OWNER_ID, () => fileIn('harness', `faults/${f.fingerprint}.md`))
+function writeFaultPage(f: Fault): void {
+  const path = fileIn('harness', `faults/${f.fingerprint}.md`)
   mkdirSync(join(path, '..'), { recursive: true })
   writeAtomic(path, faultPage(f))
 }

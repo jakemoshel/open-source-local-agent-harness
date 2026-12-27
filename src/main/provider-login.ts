@@ -2,13 +2,14 @@ import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { homedir } from 'node:os'
 import type { ProviderLogin } from '@shared/types'
 import { authStatus, claudeBinary, codexBinary } from './auth'
+import { bus } from './bus'
 import { agentEnv } from './env'
-import { profileId, withProfile } from './profile-context'
+import { loadLoginEnv } from './paths'
 import { cleanOutput, RELAY } from './terminal'
 
 /**
- * Subscription sign-in for someone who isn't at the Mac mini. The CLI runs here, in a hidden PTY scoped to the
- * profile's own credential store, and only its sign-in link goes to the person:
+ * Subscription sign-in from away from the Mac mini. The CLI runs here in a hidden PTY, and only its sign-in link goes
+ * to the phone:
  * - Codex uses device authorization: they open the link anywhere and type the one-time code.
  * - Claude prints a link whose approval page shows a code; they send it back and it is typed into the waiting CLI.
  *   That code is single-use and only redeemable with the PKCE verifier held by this process, so it is not a credential.
@@ -30,7 +31,7 @@ const LOGIN_TTL_MS = 15 * 60_000
 const START_TIMEOUT_MS = 30_000
 const VERIFY_TIMEOUT_MS = 90_000
 const MAX_OUTPUT = 64 * 1024
-const logins = new Map<string, Login>()
+const logins = new Map<Provider, Login>()
 const live = (l: Login | undefined): l is Login => !!l && (l.info.state === 'waiting' || l.info.state === 'verifying')
 const snapshot = (l: Login): ProviderLogin => ({ ...l.info })
 
@@ -64,34 +65,33 @@ function lastLine(raw: string): string {
 }
 
 export function loginStatus(provider: Provider): ProviderLogin | null {
-  const l = logins.get(`${profileId()}:${provider}`)
+  const l = logins.get(provider)
   return l ? snapshot(l) : null
 }
 
 export function loginListening(provider: Provider, key: string): boolean {
-  const l = logins.get(`${profileId()}:${provider}`)
+  const l = logins.get(provider)
   return live(l) && l.listeners.has(key)
 }
 
-/** The Claude sign-in in this profile that is waiting for the pasted code, if any. */
+/** Whether a Claude sign-in is waiting for the pasted code. */
 export function waitingForClaudeCode(): boolean {
-  const l = logins.get(`${profileId()}:claude`)
+  const l = logins.get('claude')
   return live(l) && l.info.state === 'waiting' && l.info.needsCode
 }
 
-/** A subscription approval is active work too, across every profile. An update must not kill its PKCE process. */
+/** A subscription approval is active work too. An update must not kill its PKCE process. */
 export function loginsBusyForUpdate(): boolean {
   return [...logins.values()].some(live)
 }
 
 /**
- * Start a sign-in for the current profile, or return the one already waiting so a repeated request doesn't
+ * Start a sign-in, or return the one already waiting so a repeated request doesn't
  * invalidate a link the person may already have open. `listen` is told once when it ends; one per key.
  */
 export async function startLogin(provider: Provider, listen?: { key: string; fn: Listener }): Promise<ProviderLogin> {
-  const profile = profileId()
-  const k = `${profile}:${provider}`
-  const existing = logins.get(k)
+  await loadLoginEnv()
+  const existing = logins.get(provider)
   if (live(existing)) {
     if (listen) existing.listeners.set(listen.key, listen.fn)
     return snapshot(existing)
@@ -105,7 +105,7 @@ export async function startLogin(provider: Provider, listen?: { key: string; fn:
 
   let resolveDone!: (info: ProviderLogin) => void
   const login: Login = {
-    info: { profile, provider, state: 'waiting', url: null, userCode: null, needsCode: provider === 'claude', expiresAt: Date.now() + LOGIN_TTL_MS, detail: 'Starting sign-in…' },
+    info: { provider, state: 'waiting', url: null, userCode: null, needsCode: provider === 'claude', expiresAt: Date.now() + LOGIN_TTL_MS, detail: 'Starting sign-in…' },
     child, output: '', listeners: new Map(listen ? [[listen.key, listen.fn]] : []),
     timer: setTimeout(() => login.finish('expired', 'The sign-in link expired. Start again to get a new one.'), LOGIN_TTL_MS),
     done: new Promise((r) => { resolveDone = r }),
@@ -115,13 +115,14 @@ export async function startLogin(provider: Provider, listen?: { key: string; fn:
       login.info = { ...login.info, state, detail, needsCode: false }
       if (child.exitCode === null && child.signalCode === null) child.kill('SIGTERM')
       const info = snapshot(login)
+      if (state === 'connected') bus.emit('auth:changed', { provider, ok: true })
       for (const fn of login.listeners.values()) try { fn(info) } catch { /* a failed notification must not break the others */ }
       login.listeners.clear()
       resolveDone(info)
     }
   }
   login.timer.unref()
-  logins.set(k, login)
+  logins.set(provider, login)
 
   let ready!: () => void, failed!: (err: Error) => void
   const started = new Promise<void>((yes, no) => { ready = yes; failed = no })
@@ -146,7 +147,7 @@ export async function startLogin(provider: Provider, listen?: { key: string; fn:
     // The CLI exits after a completed or rejected sign-in; the credential store is the source of truth.
     login.info = { ...login.info, state: 'verifying', needsCode: false, detail: 'Checking the new login…' }
     const tail = lastLine(login.output)
-    void withProfile(profile, () => authStatus(true))
+    void authStatus(true)
       .then((status) => {
         const p = status[provider]
         if (p.ok) login.finish('connected', p.detail)
@@ -170,11 +171,11 @@ export async function startLogin(provider: Provider, listen?: { key: string; fn:
 
 /** Type the code from Claude's approval page into the waiting sign-in and wait for the result. */
 export async function submitLoginCode(text: string): Promise<ProviderLogin> {
-  const login = logins.get(`${profileId()}:claude`)
+  const login = logins.get('claude')
   if (!live(login) || !login.info.needsCode) throw new Error('No Claude sign-in is waiting for a code. Start one with /connect claude.')
   const code = normalizeLoginCode(text)
   if (!code) throw new Error('That doesn’t look like the code from Claude’s approval page. Copy the whole code, including the # in the middle.')
-  const expectedState = login.info.url ? new URL(login.info.url).searchParams.get('state') : null
+  const expectedState = URL.canParse(login.info.url ?? '') ? new URL(login.info.url!).searchParams.get('state') : null
   if (!expectedState || code.split('#')[1] !== expectedState) throw new Error('That code belongs to a different sign-in. Use the latest link from /connect claude.')
   login.info = { ...login.info, state: 'verifying', needsCode: false, detail: 'Checking the code…' }
   login.child.stdin.write(code + '\r')
@@ -187,16 +188,12 @@ export async function submitLoginCode(text: string): Promise<ProviderLogin> {
   }
 }
 
+/** null when nothing is waiting: an earlier, already-ended sign-in must not read as "cancelled" again. */
 export function cancelLogin(provider: Provider): ProviderLogin | null {
-  const l = logins.get(`${profileId()}:${provider}`)
-  if (!l) return null
+  const l = logins.get(provider)
+  if (!live(l)) return null
   l.finish('cancelled', 'Sign-in cancelled')
   return snapshot(l)
-}
-
-/** Stop every sign-in in a disabled profile. */
-export function cancelAllLogins(profile: string): void {
-  for (const l of logins.values()) if (l.info.profile === profile) l.finish('cancelled', 'Sign-in cancelled')
 }
 
 /** On quit: end the CLIs without messaging anyone, since gateways are shutting down too. */
@@ -209,14 +206,14 @@ export function stopAllLogins(): void {
 
 const label = (p: Provider) => p === 'claude' ? 'Claude' : 'ChatGPT (Codex)'
 
-/** What to send the person. `byOwner` changes who they are told started it, which Codex's own warning asks about. */
-export function loginInstructions(info: ProviderLogin, byOwner = false): string {
+/** What to send to the phone. */
+export function loginInstructions(info: ProviderLogin): string {
   const minutes = Math.max(1, Math.round((info.expiresAt - Date.now()) / 60_000))
-  const who = byOwner ? 'The owner started this sign-in for you' : 'You started this sign-in'
+  const who = 'You started this sign-in'
   if (info.provider === 'codex') {
-    return `To connect your ChatGPT subscription to Jarvis:\n1. Open ${info.url} and sign in with your own ChatGPT account.\n2. Enter this code: ${info.userCode}\n\n${who}, so it's safe to continue. The code expires in ${minutes} min. I'll message you here when it's connected. Send /connect cancel to stop.`
+    return `To connect your ChatGPT subscription to Jarvis:\n1. Open ${info.url} and sign in with your ChatGPT account.\n2. Enter this code: ${info.userCode}\n\n${who}, so it's safe to continue. The code expires in ${minutes} min. I'll message you here when it's connected. Send /connect cancel to stop.`
   }
-  return `To connect your Claude subscription to Jarvis:\n1. Open this link and sign in with your own Claude account:\n${info.url}\n2. After you approve, Claude shows a code. Copy it and send it here as its own message.\n\n${who}. The link expires in ${minutes} min. Send /connect cancel to stop.`
+  return `To connect your Claude subscription to Jarvis:\n1. Open this link and sign in with your Claude account:\n${info.url}\n2. After you approve, Claude shows a code. Copy it and send it here as its own message.\n\n${who}. The link expires in ${minutes} min. Send /connect cancel to stop.`
 }
 
 export function loginResultText(info: ProviderLogin): string {

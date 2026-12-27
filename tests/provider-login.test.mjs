@@ -19,7 +19,7 @@ process.stdin.on('data', (d) => {
   buf += d
   if (!buf.includes('\\r') && !buf.includes('\\n')) return
   const code = buf.trim()
-  if (code === '${GOOD}') { require('fs').writeFileSync(process.env.FAKE_AUTH_DIR + '/auth-claude', process.env.JARVIS_TEST_PROFILE || ''); console.log('Login successful.'); process.exit(0) }
+  if (code === '${GOOD}') { require('fs').writeFileSync(process.env.FAKE_AUTH_DIR + '/auth-claude', ''); console.log('Login successful.'); process.exit(0) }
   console.log('Login failed: Request failed with status code 400'); process.exit(1)
 })
 `)
@@ -40,7 +40,6 @@ async function setup(t, { dying } = {}) {
   t.after(() => { m?.stopAllLogins(); rmSync(dir, { recursive: true, force: true }) })
   const bins = fakeClis(dir)
   const env = { HOME: dir, PATH: process.env.PATH, FAKE_AUTH_DIR: dir }
-  const ctx = await loadModule('src/main/profile-context.ts')
   const status = (p) => existsSync(join(dir, `auth-${p}`))
   var m = await loadModule('src/main/provider-login.ts', {
     './auth': {
@@ -51,12 +50,11 @@ async function setup(t, { dying } = {}) {
         codex: { ok: status('codex'), detail: status('codex') ? 'ChatGPT subscription' : 'Not logged in' }
       })
     },
-    './env': { agentEnv: () => ({ ...env, JARVIS_TEST_PROFILE: ctx.profileId() }) },
-    './profile-context': ctx,
+    './env': { agentEnv: () => env },
     './config': { defaultCwd: () => dir },
     './paths': { expandHome: (p) => p }
   })
-  return { m, ctx, dir }
+  return { m, dir }
 }
 
 const until = async (fn, ms = 5000) => {
@@ -118,28 +116,22 @@ test('Codex: device code is parsed and approval on another device connects', asy
   assert.equal(m.waitingForClaudeCode(), false)
   assert.equal(m.loginsBusyForUpdate(), true, 'Codex approval is also active work')
   assert.match(m.loginInstructions(info), /Enter this code: 5E9W-VNZYK/)
-  assert.match(m.loginInstructions(info, true), /The owner started this sign-in for you/)
   writeFileSync(join(dir, 'approve-codex'), '')
   await until(() => heard.length > 0)
   assert.deepEqual(heard, ['connected'])
   assert.equal(m.loginStatus('codex').state, 'connected')
 })
 
-test('sign-ins are per profile, cancel stops the CLI, and a CLI that dies early is reported', async (t) => {
-  const { m, ctx } = await setup(t)
-  const ethan = await ctx.withProfile('ethan', () => m.startLogin('claude'))
-  assert.equal(ethan.profile, 'ethan')
-  assert.equal(m.loginStatus('claude'), null, 'Owner does not see Ethan’s sign-in')
-  assert.equal(m.waitingForClaudeCode(), false)
-  assert.equal(m.loginsBusyForUpdate(), true, 'an update waits for other profiles too')
-  assert.equal(ctx.withProfile('ethan', () => m.waitingForClaudeCode()), true)
+test('cancel stops the CLI, notifies the listener once, and leaves nothing waiting', async (t) => {
+  const { m } = await setup(t)
   const heard = []
-  await ctx.withProfile('ethan', () => m.startLogin('claude', { key: 'x', fn: (i) => heard.push(i.state) }))
-  m.cancelAllLogins('ethan')
+  await m.startLogin('claude', { key: 'x', fn: (i) => heard.push(i.state) })
+  assert.equal(m.loginsBusyForUpdate(), true)
+  assert.equal(m.cancelLogin('claude').state, 'cancelled')
   assert.deepEqual(heard, ['cancelled'])
+  assert.equal(m.cancelLogin('claude'), null, 'an ended sign-in is not cancelled again')
   assert.equal(m.loginsBusyForUpdate(), false)
-  assert.equal(ctx.withProfile('ethan', () => m.loginStatus('claude')).state, 'cancelled')
-  await assert.rejects(ctx.withProfile('ethan', () => m.submitLoginCode(GOOD)), /No Claude sign-in/)
+  await assert.rejects(m.submitLoginCode(GOOD), /No Claude sign-in/)
 })
 
 test('a CLI that exits before showing a link fails the start', async (t) => {
@@ -152,12 +144,12 @@ test('chat: /connect replies with the link, the pasted code never reaches the ag
   const sent = [], replies = [], calls = []
   let waiting = false, listener = null
   const m = await loadModule('src/main/gateways/commands.ts', {
+    '../accountability': { handleAccountabilityCommand: () => null },
     '../updater': { applyUpdate() {} },
     '../config': { cfg: () => ({ gateways: { idleResetMinutes: 0 } }) },
-    '../db': { deleteConversation: () => undefined, getConversation: () => null, listRuns: () => [], kvGet: () => null, kvSet() {} },
+    '../db': { recordReplyLatency() {}, deleteConversation: () => undefined, getConversation: () => null, listRuns: () => [], kvGet: () => null, kvSet() {} },
     '../runs': { cancelRun: () => undefined, sendMessage: async (a) => { sent.push(a.prompt); return { run: { id: 'r' } } }, waitForRun: async () => ({ status: 'succeeded', result: 'agent reply' }) },
     '../context': { markExplicitReset: () => undefined },
-    './approvals': { rememberChat: () => undefined, answerApproval: () => null },
     '../provider-login': {
       startLogin: async (provider, listen) => { calls.push(['start', provider]); listener = listen; waiting = provider === 'claude'; return { provider, url: 'https://x/oauth/authorize?redirect_uri=https', userCode: null, expiresAt: Date.now() + 9e5 } },
       loginInstructions: (i) => `link ${i.url}`,
@@ -186,43 +178,4 @@ test('chat: /connect replies with the link, the pasted code never reaches the ag
   assert.match(replies.at(-1), /No Claude sign-in.*\/connect claude/)
   await m.handleInbound(msg('/connect cancel'))
   assert.equal(replies.at(-1), 'No sign-in is waiting.')
-})
-
-test('approvals asked over chat: 1/2/3 answers settle the oldest request and never reach the agent', async () => {
-  const { EventEmitter } = await import('node:events')
-  const bus = new EventEmitter()
-  let profile = 'owner'
-  const resolved = []
-  const m = await loadModule('src/main/gateways/approvals.ts', {
-    '../bus': { bus },
-    '../db': { getRun: (id) => ({ conversationKey: id.startsWith('other') ? 'slack:elsewhere' : 'imessage:+1555' }) },
-    '../profile-context': { profileId: () => profile, isOwner: () => profile === 'owner' },
-    '../runs': { resolveApproval: (id, approve, always, via) => { resolved.push({ id, approve, always, via }); return { id, allowedAlways: always ? 'this exact command' : undefined } } },
-    '../safeguards': { subjectOf: (tool, input) => input.command, allowAlwaysRule: () => ({ label: 'this exact command' }) }
-  })
-  for (const [text, want] of [['1', 'yes'], [' Yes! ', 'yes'], ['2', 'always'], ['always allow', 'always'], ['3', 'no'], ['nope', 'no'], ['yes, and email Sam', null], ['12', null], ['stop', null]]) {
-    assert.equal(m.parseApprovalAnswer(text), want, text)
-  }
-  m.initApprovalPrompts()
-  const sent = []
-  m.rememberChat('imessage:+1555', async (t) => { sent.push(t) })
-  assert.equal(m.answerApproval('imessage:+1555', '1', 'iMessage'), null, 'nothing asked yet: 1 is an ordinary message')
-  bus.emit('approval:update', { id: 'a1', runId: 'r', tool: 'Bash', input: { command: 'npm test' }, status: 'pending' })
-  bus.emit('approval:update', { id: 'a2', runId: 'r', tool: 'Bash', input: { command: 'git push' }, status: 'pending' })
-  bus.emit('approval:update', { id: 'x', runId: 'other', tool: 'Bash', input: { command: 'ls' }, status: 'pending' })
-  assert.equal(sent.length, 2, 'only this chat’s runs are asked here')
-  assert.match(sent[0], /Run: npm test/)
-  assert.match(sent[0], /1 = Yes · 2 = Yes, and always allow this exact command · 3 = No/)
-  assert.equal(m.answerApproval('imessage:+1555', 'what is this?', 'iMessage'), null)
-  assert.match(m.answerApproval('imessage:+1555', '2', 'iMessage'), /always allow|allow this exact command from now on/)
-  assert.deepEqual(resolved[0], { id: 'a1', approve: true, always: true, via: 'iMessage' })
-  bus.emit('approval:update', { id: 'a2', status: 'approved' })
-  assert.equal(m.answerApproval('imessage:+1555', '3', 'iMessage'), null, 'settled in the app: nothing left to answer here')
-  profile = 'sam'
-  const memberSent = []
-  m.rememberChat('imessage:+1555', async (t) => { memberSent.push(t) })
-  bus.emit('approval:update', { id: 'm1', runId: 'r', tool: 'Bash', input: { command: 'ls' }, status: 'pending' })
-  assert.match(memberSent[0], /Reply 1 = Yes · 3 = No$/)
-  m.answerApproval('imessage:+1555', 'always', 'iMessage')
-  assert.deepEqual(resolved.at(-1), { id: 'm1', approve: true, always: false, via: 'iMessage' }, 'members cannot loosen safeguards')
 })

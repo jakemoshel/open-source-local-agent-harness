@@ -1,7 +1,9 @@
+import { phoneDiagnostics } from './phone'
 import { execFile } from 'node:child_process'
 import { existsSync, statfsSync, statSync } from 'node:fs'
 import { isAbsolute, join } from 'node:path'
 import { promisify } from 'node:util'
+import { Worker } from 'node:worker_threads'
 import { app } from 'electron'
 import type { DoctorCheck, DoctorReport } from '@shared/types'
 import { authStatus } from './auth'
@@ -11,16 +13,86 @@ import { getDb, listRuns } from './db'
 import { blockedInProcessEnv } from './env'
 import { gatewayStatuses, restartFailedGateways } from './gateways'
 import { listMemoryFiles, soulPath } from './memory'
-import { expandHome, paths, which } from './paths'
+import { expandHome, loadLoginEnv, paths, which } from './paths'
 import { catchUpSchedules, scheduleError } from './scheduler'
 import { appBundlePath, listServices, permissionStatus, SELF_LABEL, syncKeepAlive } from './system'
 import { getUpdateStatus } from './updater'
 import { mcpShareStatus } from './mcp-share'
 import { concurrencyTracker } from './concurrency-tracker'
 import { faultDue, listFaults, type Fault } from './faults'
+import { selfRepairStatus } from './late-bound'
 
 const run = promisify(execFile)
 const GB = 1024 ** 3
+const QUICK_CHECK_TIMEOUT_MS = 30_000
+const QUICK_CHECK_BUSY_TIMEOUT_MS = 5_000
+
+export function resolveDoctorDbWorkerPath(baseDir = import.meta.dirname): string {
+  const unpackedDir = baseDir.replace('app.asar/', 'app.asar.unpacked/')
+  const candidates = [
+    join(unpackedDir, 'doctor-db-worker.js'),
+    join(unpackedDir, '../doctor-db-worker.js'),
+    join(baseDir, 'doctor-db-worker.js'),
+    join(baseDir, '../doctor-db-worker.js'),
+    join(baseDir, 'doctor-db-worker.mjs')
+  ]
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) return candidate
+  }
+  return candidates[0]
+}
+
+export function runQuickCheckInWorker(
+  dbPath: string,
+  opts: { timeoutMs?: number; busyTimeoutMs?: number; workerPath?: string } = {}
+): Promise<unknown> {
+  const timeoutMs = opts.timeoutMs ?? QUICK_CHECK_TIMEOUT_MS
+  const busyTimeoutMs = opts.busyTimeoutMs ?? QUICK_CHECK_BUSY_TIMEOUT_MS
+  const workerPath = opts.workerPath ?? resolveDoctorDbWorkerPath()
+  return new Promise((resolve, reject) => {
+    let settled = false
+    let worker: Worker
+    try {
+      worker = new Worker(workerPath, { workerData: { dbPath, busyTimeoutMs } })
+    } catch (err) {
+      reject(err)
+      return
+    }
+    const finish = (fn: () => void) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      fn()
+    }
+    const timer = setTimeout(() => {
+      finish(() => {
+        void worker.terminate()
+        const err = new Error(`Database integrity check timed out after ${timeoutMs}ms`) as Error & { code?: string }
+        err.code = 'ETIMEDOUT'
+        reject(err)
+      })
+    }, timeoutMs)
+    timer.unref?.()
+
+    worker.once('message', (msg: { ok: true; result: unknown } | { ok: false; error: string; code?: string }) => {
+      finish(() => {
+        if (msg && msg.ok) {
+          resolve(msg.result)
+        } else {
+          const err = new Error(msg?.error ?? 'Database integrity check failed') as Error & { code?: string }
+          if (msg?.code) err.code = msg.code
+          reject(err)
+        }
+      })
+    })
+    worker.once('error', (err) => {
+      finish(() => reject(err))
+    })
+    worker.once('exit', (code) => {
+      finish(() => reject(new Error(`Database integrity worker exited unexpectedly (code ${code})`)))
+    })
+  })
+}
 
 type Check = Omit<DoctorCheck, 'id' | 'area'>
 const ok = (title: string, detail = ''): Check => ({ status: 'ok', title, detail })
@@ -37,12 +109,42 @@ async function out(cmd: string, args: string[]): Promise<string | null> {
 
 const checks: { id: string; area: DoctorCheck['area']; run: () => Promise<Check> | Check }[] = [
   {
+    id: 'phone',
+    area: 'system',
+    run: () => {
+      const d = phoneDiagnostics()
+      const detail = JSON.stringify(d, null, 2)
+      if (d.error || !d.listening) return fail('Phone listener unavailable', detail, 'Check port 8765 for another listener, then restart Jarvis.')
+      return ok('Phone API ready', detail)
+    }
+  },
+  {
+    id: 'phone-tailscale',
+    area: 'system',
+    run: async () => {
+      const bundledCli = '/Applications/Tailscale.app/Contents/MacOS/Tailscale'
+      const bin = which('tailscale') ?? (existsSync(bundledCli) ? bundledCli : null)
+      const fix = 'On this Mac, inspect `tailscale serve status`, then publish the phone listener with `tailscale serve --bg http://127.0.0.1:8765`. Keep existing routes; use Serve, never Funnel.'
+      if (!bin) return warn('Tailscale CLI unavailable', 'The phone needs a private HTTPS route to the phone listener.', fix)
+      const raw = await out(bin, ['serve', 'status', '--json'])
+      if (!raw) return warn('Cannot inspect Tailscale Serve', 'Check that Tailscale is running and signed in on this Mac.', fix)
+      let status
+      try { status = JSON.parse(raw) } catch { return warn('Cannot read Tailscale Serve status', 'Tailscale did not return valid JSON.', fix) }
+      // Only the persistent configuration counts: Foreground routes disappear when their process exits.
+      const routes = Object.entries(status?.Web ?? {}).filter(([host, web]) =>
+        host.endsWith(':443') && (web as { Handlers?: Record<string, { Proxy?: string }> })?.Handlers?.['/']?.Proxy === 'http://127.0.0.1:8765')
+      if (routes.some(([host]) => status.AllowFunnel?.[host] === true)) return fail('Phone listener exposed through Funnel', 'The phone HTTPS route is public rather than restricted to the tailnet.', 'Disable Funnel for the phone route on this Mac; retain private Tailscale Serve.')
+      if (status?.TCP?.['443']?.HTTPS !== true || !routes.length) return warn('Private phone HTTPS route missing', 'The phone cannot reach the phone listener through HTTPS port 443 on this Mac.', fix)
+      return ok('Private phone HTTPS route ready', `${routes.map(([host]) => host).join(', ')} → http://127.0.0.1:8765`)
+    }
+  },
+  {
     id: 'app-location',
     area: 'system',
     run: () => {
       if (!app.isPackaged) return ok('Development build', process.execPath)
       const path = appBundlePath()
-      if (path.includes('/AppTranslocation/')) return fail('Running from a translocated copy', path, 'Quit, drag Mac Mini Jarvis into /Applications, and open it from there. Updates and the startup service cannot work from here.')
+      if (path.includes('/AppTranslocation/')) return fail('Running from a translocated copy', path, 'Quit, drag Jarvis into /Applications, and open it from there. Updates and the startup service cannot work from here.')
       if (!path.startsWith('/Applications/')) return warn('Not installed in /Applications', path, 'Move the app into /Applications so updates and the startup service point at a stable path.')
       return ok('Installed', path)
     }
@@ -59,9 +161,10 @@ const checks: { id: string; area: DoctorCheck['area']; run: () => Promise<Check>
     id: 'latency',
     area: 'agents',
     run: () => {
-      // Median time to first output over the last 200 runs that recorded it.
-      const ms = (getDb().prepare(`SELECT json_extract(usage,'$.firstOutputMs') ms FROM runs
-        WHERE json_extract(usage,'$.firstOutputMs') IS NOT NULL ORDER BY created_at DESC LIMIT 200`).all() as { ms: number }[]).map((r) => r.ms).sort((a, b) => a - b)
+      // Median time to first output over up to 200 samples from the most recent 1,000 runs.
+      const ms = (getDb().prepare(`SELECT ms FROM (
+        SELECT json_extract(usage,'$.firstOutputMs') ms FROM runs ORDER BY created_at DESC LIMIT 1000
+      ) WHERE ms IS NOT NULL LIMIT 200`).all() as { ms: number }[]).map((r) => r.ms).sort((a, b) => a - b)
       const median = ms.length ? `${(ms[Math.floor(ms.length / 2)] / 1000).toFixed(1)}s` : 'n/a'
       const mcp = mcpShareStatus().map((m) => `${m.name}${m.running ? '' : ' (stopped)'}: ${m.sessions} session${m.sessions === 1 ? '' : 's'}`)
       const detail = [`First output: ${median} (${ms.length} runs)`, 'Agent processes exit after each job', `Shared MCP servers: ${mcp.join(', ') || 'none yet'}`].join('\n')
@@ -122,10 +225,28 @@ const checks: { id: string; area: DoctorCheck['area']; run: () => Promise<Check>
   {
     id: 'database',
     area: 'system',
-    run: () => {
-      const result = getDb().pragma('quick_check', { simple: true })
-      const size = statSync(paths.db).size
-      const wal = existsSync(`${paths.db}-wal`) ? statSync(`${paths.db}-wal`).size : 0
+    run: async () => {
+      const db = getDb()
+      const dbPath = paths.db
+      let result: unknown
+      if (!dbPath || dbPath === ':memory:') {
+        result = db.pragma('quick_check', { simple: true })
+      } else {
+        try {
+          result = await runQuickCheckInWorker(dbPath)
+        } catch (err) {
+          const e = err as Error & { code?: string }
+          if (e.code === 'SQLITE_BUSY' || e.code === 'SQLITE_LOCKED') {
+            return fail('Database busy during integrity check', e.message, 'Retry doctor once heavy database writes finish.')
+          }
+          if (e.code === 'SQLITE_CORRUPT' || e.code === 'SQLITE_NOTADB') {
+            return fail('Database integrity check failed', e.message, 'Quit Jarvis and restore data/harness.db from a backup, or move it aside to start fresh.')
+          }
+          return fail('Database integrity check failed', e.message, 'Retry doctor; if this persists, quit Jarvis and verify data/harness.db.')
+        }
+      }
+      const size = statSync(dbPath).size
+      const wal = existsSync(`${dbPath}-wal`) ? statSync(`${dbPath}-wal`).size : 0
       if (result !== 'ok') return fail('Database integrity check failed', String(result), 'Quit Jarvis and restore data/harness.db from a backup, or move it aside to start fresh.')
       return ok('Database healthy', `${(size / 1024 ** 2).toFixed(1)} MB${wal > 64 * 1024 ** 2 ? `, WAL ${(wal / 1024 ** 2).toFixed(0)} MB` : ''}`)
     }
@@ -213,12 +334,12 @@ const checks: { id: string; area: DoctorCheck['area']; run: () => Promise<Check>
   {
     id: 'accessibility',
     area: 'system',
-    run: () => (permissionStatus().accessibility ? ok('Accessibility granted') : warn('No Accessibility access', 'Agents cannot click or type in other apps (System Events UI scripting).', 'System Settings → Privacy & Security → Accessibility → enable Mac Mini Jarvis.'))
+    run: () => (permissionStatus().accessibility ? ok('Accessibility granted') : warn('No Accessibility access', 'Agents cannot click or type in other apps (System Events UI scripting).', 'System Settings → Privacy & Security → Accessibility → enable Jarvis.'))
   },
   {
     id: 'screen-recording',
     area: 'system',
-    run: () => (permissionStatus().screenRecording ? ok('Screen Recording granted') : warn('No Screen Recording access', 'Agents cannot take screenshots to see what is on screen.', 'System Settings → Privacy & Security → Screen & System Audio Recording → enable Mac Mini Jarvis.'))
+    run: () => (permissionStatus().screenRecording ? ok('Screen Recording granted') : warn('No Screen Recording access', 'Agents cannot take screenshots to see what is on screen.', 'System Settings → Privacy & Security → Screen & System Audio Recording → enable Jarvis.'))
   },
   {
     id: 'schedules',
@@ -277,6 +398,20 @@ const checks: { id: string; area: DoctorCheck['area']; run: () => Promise<Check>
     }
   },
   {
+    id: 'self-repair',
+    area: 'system',
+    run: () => {
+      const r = selfRepairStatus()
+      const detail = JSON.stringify(r, null, 2)
+      if (!r.enabled) return ok(`Self-repair off: ${r.reason}`, detail)
+      if (!r.started) return fail('Self-repair never started', detail, 'Restart Jarvis; check main.log for a startup:self-repair error.')
+      // Slices are bounded by sliceMinutes; one running for hours means a wait that never resolved.
+      if (r.activity && r.activity.minutes > 6 * 60) return warn(`Self-repair stuck on ${r.activity.kind} for ${r.activity.minutes} minutes`, detail, 'Restart Jarvis to release it; the job resumes from its checkpoint.')
+      if (r.capped) return warn(`Self-repair hit its daily cap (${r.maxPerDay})`, detail, 'Raise selfRepair.maxPerDay in Settings → Self-improvement, or wait a day.')
+      return ok(r.activity ? `Self-repair working on a ${r.activity.kind}` : r.nextDue ? 'Self-repair has a fault queued' : 'Self-repair idle', detail)
+    }
+  },
+  {
     id: 'updates',
     area: 'updates',
     run: () => {
@@ -303,6 +438,7 @@ export async function runDoctor(opts: { fix?: boolean } = {}): Promise<DoctorRep
     catchUpSchedules()
     fixed.push('Ran any schedules missed in the last 12 hours')
   }
+  await loadLoginEnv()
   const results = await Promise.all(
     checks.map(async (c): Promise<DoctorCheck> => {
       try {

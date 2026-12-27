@@ -6,14 +6,18 @@ const api = {
     if (!res.ok) throw new Error(res.error)
     return res.result as T
   },
+  openDesktop: (id?: string) => ipcRenderer.invoke('panel:open-desktop', id),
+  togglePanel: () => ipcRenderer.invoke('panel:toggle'),
+  hidePanel: () => ipcRenderer.invoke('panel:hide'),
   ops: () => ipcRenderer.invoke('ops:list'),
   open: (target: string) => ipcRenderer.invoke('shell:open', target),
   reveal: (target: string) => ipcRenderer.invoke('shell:reveal', target),
-  on: (fn: (channel: string, payload: unknown, profile: string) => void) => {
-    const handler = (_e: unknown, channel: string, payload: unknown, profile: string) => fn(channel, payload, profile)
+  on: (fn: (channel: string, payload: unknown, seq?: number) => void) => {
+    const handler = (_e: unknown, channel: string, payload: unknown, seq?: number) => fn(channel, payload, seq)
     ipcRenderer.on('bus', handler)
     return () => ipcRenderer.removeListener('bus', handler)
   },
+  setChannels: (channels: string[]) => ipcRenderer.send('bus:channels', channels),
   onNavigate: (fn: (path: string) => void) => {
     const handler = (_e: unknown, path: string) => fn(path)
     ipcRenderer.on('navigate', handler)
