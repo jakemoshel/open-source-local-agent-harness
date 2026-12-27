@@ -7,5 +7,10 @@ __pycache__/
 .pytest_cache/
 .venv/
 bench-results/
-.env
-.env.*
+
+# Local developer instructions and historical machine-specific notes.
+/AGENTS.md
+/CLAUDE.md
+/docs/claude-auth-loss-2026-10-03.md
+/docs/memory-sync-discovery.md
+/docs/memory-sync-discovery.json

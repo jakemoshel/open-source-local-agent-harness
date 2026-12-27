@@ -191,6 +191,34 @@ const hermes = {
 
 // ---------- main ----------
 
+if (argv.includes('--corrections')) {
+  try {
+    const exporting = argv.includes('--export')
+    const caseId = Number(flag(exporting ? 'export' : 'case'))
+    if ((exporting || argv.includes('--case')) && (!Number.isSafeInteger(caseId) || caseId < 1)) throw new Error('Specify a positive correction case ID')
+    if (argv.includes('--list')) {
+      console.table(await jarvisRequest('__corrections', { action: 'list' }))
+    } else if (exporting) {
+      const fixture = await jarvisRequest('__corrections', { action: 'export', caseId })
+      console.log(JSON.stringify(fixture, null, 2))
+    } else {
+      const cases = caseId ? [{ id: caseId }] : await jarvisRequest('__corrections', { action: 'list' })
+      const results = []
+      for (const entry of cases) {
+        const result = await jarvisRequest('__corrections', { action: 'replay', caseId: entry.id, ...JARVIS_OPTS })
+        results.push(result)
+        if (!(result.completed && result.noToolCalls && result.noToolErrors && result.exactAnswer)) process.exitCode = 1
+      }
+      if (results.length) console.table(results)
+      else console.log('No private correction cases recorded yet.')
+    }
+  } catch (error) {
+    console.error(error.message)
+    process.exitCode = 1
+  }
+  process.exit(process.exitCode ?? 0)
+}
+
 const adapters = [jarvis, hermes].filter((a) => !ONLY || a.name === ONLY)
 const results = { startedAt: new Date().toISOString(), reps: REPS, hermesCmd: HERMES_CMD, jarvis: JARVIS_OPTS, harnesses: {} }
 

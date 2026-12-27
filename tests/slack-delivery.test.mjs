@@ -1,3 +1,5 @@
+process.env.JARVIS_OWNER_PHONE ??= '+15551234567'
+process.env.JARVIS_OWNER_SLACK ??= 'U0123ABCD'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
@@ -10,7 +12,7 @@ const refused = () => new WebAPIRequestError(new TypeError('fetch failed', {
 }))
 
 async function fixture(t, post, realClient = false) {
-  const handlers = {}, clients = [], options = [], waits = []
+  const handlers = {}, clients = [], options = [], waits = [], kv = new Map()
   let inbound, eventNumber = 0
   class App {
     constructor(opts) {
@@ -31,9 +33,8 @@ async function fixture(t, post, realClient = false) {
     '@slack/bolt': { App, LogLevel: { ERROR: 'error' } },
     '../config': { cfg: () => config },
     '../env': { readEnvFile: () => ({ SLACK_BOT_TOKEN: 't', SLACK_APP_TOKEN: 'a' }) },
-    '../profiles': { profileForSender: () => ({ id: 'owner' }) },
     './commands': { handleInbound: async msg => { inbound = msg } },
-    '../db': { audit() {} },
+    '../db': { audit() {}, kvGet: k => kv.get(k), kvSet: (k, v) => kv.set(k, v) },
     '../meetings': { archiveMeeting() {}, readMeetingNotes() {} }
   })
   const gateway = mod.createSlack(() => {})
@@ -52,11 +53,11 @@ async function fixture(t, post, realClient = false) {
     return setImmediate(fn, ...args)
   })
   return {
-    gateway, clients, options, waits,
+    gateway, clients, options, waits, kv, handlers, inbound: () => inbound,
     send: text => deliver('slack', 'C123:100.1', text),
-    reply: async (text, event = {}) => {
-      await handlers.app_mention({ event: { user: 'U0OWNER123', channel: 'C123', ts: `${100 + eventNumber++}.1`, text: 'hello', ...event } })
-      return inbound.reply(text)
+    reply: async (text, event = {}, key) => {
+      await handlers.app_mention({ event: { user: 'U0123ABCD', channel: 'C123', ts: `${100 + eventNumber++}.1`, text: 'hello', ...event } })
+      return inbound.reply(text, key)
     }
   }
 }
@@ -74,7 +75,7 @@ test('proactive Slack delivery retries only the rejected chunk', async t => {
   assert.deepEqual(accepted, [first, second], 'acknowledged chunks must not be replayed by deliver()')
   assert.deepEqual(attempts.map(a => a.text), [first, second, second])
   assert.ok(attempts.every(a => a.channel === 'C123' && a.thread_ts === '100.1'))
-  assert.ok(f.waits.some(delay => delay >= 8000), 'honor Slack Retry-After before retrying')
+  assert.deepEqual(f.waits, [8000], 'Retry-After must replace backoff rather than stack with it')
 })
 
 for (const path of ['send', 'reply']) {
@@ -84,7 +85,8 @@ for (const path of ['send', 'reply']) {
     const f = await fixture(t, async args => {
       if (args.text === second && !rejected) {
         rejected = true
-        throw new WebAPIPlatformError({ ok: false, error: 'not_in_channel' })
+        // Use a genuinely transient Slack platform error (workspace migration); permanent errors like not_in_channel fail fast.
+        throw new WebAPIPlatformError({ ok: false, error: 'migration_in_progress' })
       }
       accepted.push(args.text)
       return { ok: true }
@@ -191,3 +193,106 @@ test('the real Slack SDK cannot invisibly retry an ambiguous POST', async t => {
   assert.equal(error.noRetry, true)
   assert.equal(f.options[0].clientOptions.rejectRateLimitedCalls, true)
 })
+
+ test('Slack records accepted reply IDs and admits only known owner threads without a mention', async t => {
+  const f = await fixture(t, async () => ({ ok: true, ts: '200.1' }))
+  await f.reply('CODE answer', {}, 'slack:C123:100.1#code')
+  assert.equal(f.kv.get('chat:reply-routes:slack:C123')[0].key, 'slack:C123:100.1#code')
+  const previous = f.inbound()
+  await f.handlers.message({ message: { user: 'U0123ABCD', channel: 'C123', ts: '201.1', thread_ts: 'unknown', text: 'ignore' } })
+  assert.equal(f.inbound(), previous)
+  await f.handlers.message({ message: { user: 'U0123ABCD', channel: 'C123', ts: '202.1', thread_ts: '200.1', text: 'continue' } })
+  assert.equal(f.inbound().replyTo, '200.1')
+  assert.equal(f.inbound().messageId, '202.1')
+ })
+
+test('an authorized Slack send submits the exact approved text as one message', async t => {
+  const posts = []
+  const f = await fixture(t, async args => { posts.push(args); return { ok: true } })
+  const text = '  **Keep** formatting\n\n<!here>  '
+  await f.gateway.send('C123:100.1', text, true)
+  assert.equal(posts.length, 1)
+  assert.equal(posts[0].text, text)
+  assert.equal(posts[0].mrkdwn, false)
+  assert.equal(posts[0].link_names, false)
+})
+
+for (const path of ['send', 'reply']) {
+  test(`Slack ${path} uses Retry-After instead of stacking backoff and skips sleeping after the final attempt`, async t => {
+    let calls = 0
+    const f = await fixture(t, async () => {
+      calls++
+      throw new WebAPIRateLimitedError(1)
+    })
+    await assert.rejects(f[path]('rate limited'), err => err.code === 'slack_webapi_rate_limited_error')
+    const expectedAttempts = path === 'send' ? 6 : 5
+    assert.equal(calls, expectedAttempts)
+    assert.deepEqual(f.waits, Array(expectedAttempts - 1).fill(1000))
+  })
+
+  test(`Slack ${path} falls back to exponential backoff when 429 has no valid Retry-After`, async t => {
+    let calls = 0
+    const f = await fixture(t, async () => {
+      if (++calls === 1) throw new WebAPIRateLimitedError(0)
+      return { ok: true }
+    })
+    await f[path]('fallback')
+    assert.equal(calls, 2)
+    assert.deepEqual(f.waits, [path === 'send' ? 5000 : 2000])
+  })
+
+  test(`Slack ${path} fails fast on permanent platform and 4xx errors without marking delivery uncertain`, async t => {
+    const permanentFailures = [
+      new WebAPIPlatformError({ ok: false, error: 'channel_not_found' }),
+      new WebAPIPlatformError({ ok: false, error: 'not_in_channel' }),
+      new WebAPIPlatformError({ ok: false, error: 'is_archived' }),
+      new WebAPIPlatformError({ ok: false, error: 'msg_too_long' }),
+      new WebAPIPlatformError({ ok: false, error: 'invalid_auth' }),
+      new WebAPIHTTPError(400, 'Bad Request', {}),
+      new WebAPIHTTPError(403, 'Forbidden', {}),
+      new WebAPIHTTPError(404, 'Not Found', {})
+    ]
+    let failure, calls = 0
+    const f = await fixture(t, async () => { calls++; throw failure })
+    for (const err of permanentFailures) {
+      failure = err
+      const beforeCalls = calls
+      const beforeWaits = f.waits.length
+      await assert.rejects(f[path]('hello'), e => e.permanent === true && !e.noRetry)
+      assert.equal(calls - beforeCalls, 1)
+      assert.equal(f.waits.length - beforeWaits, 0)
+    }
+  })
+
+  test(`Slack ${path} wraps a permanent failure on a later chunk as DeliveryUncertain without retrying`, async t => {
+    const attempts = []
+    const f = await fixture(t, async args => {
+      attempts.push(args.text)
+      if (args.text === second) throw new WebAPIPlatformError({ ok: false, error: 'channel_not_found' })
+      return { ok: true }
+    })
+    await assert.rejects(f[path](message), err => err.noRetry === true)
+    assert.deepEqual(attempts, [first, second])
+    assert.deepEqual(f.waits, [])
+  })
+
+  test(`Slack ${path} keeps retrying unknown platform errors and transient 4xx statuses`, async t => {
+    const transientFailures = [
+      new WebAPIPlatformError({ ok: false, error: 'some_future_slack_error' }),
+      new WebAPIPlatformError({ ok: false, error: 'org_login_required' }),
+      new WebAPIHTTPError(408, 'Request Timeout', {}),
+      new WebAPIHTTPError(429, 'Too Many Requests', {})
+    ]
+    let failure, remaining = 0
+    const f = await fixture(t, async () => {
+      if (remaining-- > 0) throw failure
+      return { ok: true }
+    })
+    for (const err of transientFailures) {
+      failure = err
+      remaining = 1
+      await f[path]('hello')
+      assert.equal(remaining, -1)
+    }
+  })
+}

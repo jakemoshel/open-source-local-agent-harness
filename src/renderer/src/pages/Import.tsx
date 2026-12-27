@@ -89,7 +89,7 @@ export function Import() {
             </button>
           ))}
           <div className="flex gap-2">
-            <Input mono value={home} onChange={(e) => setHome(e.target.value)} placeholder="~/.hermes" />
+            <Input mono value={home} onChange={(e) => setHome(e.target.value)} placeholder="~/Desktop/Hermes/HermesHome" />
             <Button variant="primary" loading={busy && !plan} disabled={!home} onClick={buildPlan}>
               Preview import
             </Button>
@@ -209,7 +209,7 @@ export function Import() {
               </div>
             ) : (
               <Button variant="primary" className="mt-2" loading={busy} onClick={async () => {
-                if (!confirm('Stop Hermes and switch iMessage, Slack and schedules to Mac Mini Jarvis?')) return
+                if (!confirm('Stop Hermes and switch iMessage, Slack and schedules to Jarvis?')) return
                 setBusy(true)
                 try {
                   setCutover(await call('hermes_cutover'))

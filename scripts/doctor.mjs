@@ -11,7 +11,7 @@ import { createConnection } from 'node:net'
 import { homedir, tmpdir, userInfo } from 'node:os'
 import { join } from 'node:path'
 
-const LABEL = 'com.macminijarvis.app'
+const LABEL = 'com.localagentharness.jarvis'
 const HOME = process.env.JARVIS_HOME ?? join(homedir(), '.jarvis')
 const direct = join(HOME, 'control.sock')
 const SOCKET = Buffer.byteLength(direct) < 100 ? direct : join(tmpdir(), `jarvis-${createHash('sha1').update(HOME).digest('hex').slice(0, 10)}.sock`)
@@ -54,7 +54,7 @@ const sh = (cmd, args) => {
 
 function offline(reason) {
   const lines = [`JARVIS diagnostics — offline (${reason})`, '']
-  const app = '/Applications/Mac Mini Jarvis.app'
+  const app = '/Applications/Jarvis.app'
   lines.push(existsSync(app) ? `✓ Installed  ${app}` : `✗ Not installed in /Applications\n    → npm run dist, then drag the app into /Applications`)
   const plist = join(homedir(), 'Library/LaunchAgents', `${LABEL}.plist`)
   const job = sh('/bin/launchctl', ['print', `gui/${userInfo().uid}/${LABEL}`])
@@ -64,7 +64,7 @@ function offline(reason) {
     const exit = /last exit code = (-?\d+)/.exec(job)?.[1]
     lines.push(`✗ LaunchAgent loaded but Jarvis is not running${exit ? ` (last exit ${exit})` : ''}\n    → launchctl kickstart -k gui/$(id -u)/${LABEL}`)
   }
-  const log = join(homedir(), 'Library/Logs/Mac Mini Jarvis/main.log')
+  const log = join(homedir(), 'Library/Logs/Jarvis/main.log')
   if (existsSync(log)) {
     const tail = readFileSync(log, 'utf8').trim().split('\n').slice(-8)
     if (tail.length) lines.push('', `Last lines of ${log}:`, ...tail.map((l) => `    ${l}`))

@@ -3,8 +3,8 @@ import { createPortal } from 'react-dom'
 import { Check, ChevronDown, Copy, Loader2, X } from 'lucide-react'
 import type { RunStatus } from '@shared/types'
 import { cx } from '@/lib/cx'
-import markUrl from '@/assets/mark.png'
-import markLightUrl from '@/assets/mark-light.png'
+import markUrl from '../../../../resources/logo.png'
+import markLightUrl from '../../../../resources/logo-light.png'
 
 type Variant = 'primary' | 'secondary' | 'ghost' | 'danger'
 type Size = 'sm' | 'md'
@@ -133,12 +133,15 @@ export function Select({ className, children, value, onChange, disabled, compact
 
   useEffect(() => {
     if (!open) return
-    const close = (e: Event) => { if (!list.current?.contains(e.target as Node) && !button.current?.contains(e.target as Node)) setOpen(false) }
+    // Capture phase: Modal stops mousedown from bubbling. Stopping it here keeps a dismissing press from also closing the Modal.
+    const close = (e: Event) => { if (!list.current?.contains(e.target as Node) && !button.current?.contains(e.target as Node)) { e.stopPropagation(); setOpen(false) } }
     const dismiss = (e: Event) => { if (!list.current?.contains(e.target as Node)) setOpen(false) }
-    document.addEventListener('mousedown', close)
+    const blur = () => setOpen(false)
+    document.addEventListener('mousedown', close, true)
     window.addEventListener('resize', dismiss)
     window.addEventListener('scroll', dismiss, true)
-    return () => { document.removeEventListener('mousedown', close); window.removeEventListener('resize', dismiss); window.removeEventListener('scroll', dismiss, true) }
+    window.addEventListener('blur', blur)
+    return () => { document.removeEventListener('mousedown', close, true); window.removeEventListener('resize', dismiss); window.removeEventListener('scroll', dismiss, true); window.removeEventListener('blur', blur) }
   }, [open])
 
   useEffect(() => { if (open) list.current?.querySelector('[data-active="true"]')?.scrollIntoView({ block: 'nearest' }) }, [active, open, pos])
@@ -400,7 +403,7 @@ export function Meter({ value, max }: { value: number; max: number }) {
   )
 }
 
-/** The Jarvis mark: HUD rings around the J.A.R.V.I.S wordmark, glowing blue on dark, deep blue on light. */
+/** The shared Jarvis logo: HUD rings around the J.A.R.V.I.S wordmark, glowing blue on dark, deep blue on light. */
 export function Mark({ className }: { className?: string }) {
   return (
     <>

@@ -33,7 +33,8 @@ class ConcurrencyTracker {
       try {
         // Writes may target missing files/directories. Resolve the existing
         // ancestor so aliases still share a lease before the target is created.
-        return resolve(realpathSync(parent), relative(parent, absolute))
+        // native: on a case-insensitive volume "Notes.md" and "notes.md" are one file and must share a lease.
+        return resolve(realpathSync.native(parent), relative(parent, absolute))
       } catch {
         const next = dirname(parent)
         if (next === parent) return absolute
@@ -47,73 +48,41 @@ class ConcurrencyTracker {
    * - write-write: another run is actively writing to this file.
    * - write-read: another run is actively reading while this run attempts to write.
    * - read-write: another run is actively writing while this run attempts to read.
+   * `exempt` names runs that cannot race this one (an ancestor waiting on its sub-run's result).
    */
-  checkConflict(runId: string, filePath: string, mode: FileMode, cwd?: string): FileConflict | null {
-    return this.checkNormalizedConflict(runId, this.normalize(filePath, cwd), mode)
+  checkConflict(runId: string, filePath: string, mode: FileMode, cwd?: string, exempt?: (runId: string) => boolean): FileConflict | null {
+    return this.checkNormalizedConflict(runId, this.normalize(filePath, cwd), mode, exempt)
   }
 
-  private checkNormalizedConflict(runId: string, norm: string, mode: FileMode): FileConflict | null {
-    const existing = this.leases.get(norm) ?? []
-
-    if (mode === 'write') {
-      const writeLease = existing.find((l) => l.runId !== runId && l.mode === 'write')
-      if (writeLease) {
-        const conflict: FileConflict = {
-          path: norm,
-          requestedByRunId: runId,
-          requestedMode: mode,
-          conflictingRunId: writeLease.runId,
-          conflictingMode: writeLease.mode,
-          type: 'write-write'
-        }
-        this.recordConflict(conflict)
-        return conflict
-      }
-
-      const readLease = existing.find((l) => l.runId !== runId && l.mode === 'read')
-      if (readLease) {
-        const conflict: FileConflict = {
-          path: norm,
-          requestedByRunId: runId,
-          requestedMode: mode,
-          conflictingRunId: readLease.runId,
-          conflictingMode: readLease.mode,
-          type: 'write-read'
-        }
-        this.recordConflict(conflict)
-        return conflict
-      }
+  private checkNormalizedConflict(runId: string, norm: string, mode: FileMode, exempt?: (runId: string) => boolean): FileConflict | null {
+    const others = (this.leases.get(norm) ?? []).filter((l) => l.runId !== runId && !exempt?.(l.runId))
+    // A writer conflicts with any other lease (writers first); a reader only with another writer.
+    const held = others.find((l) => l.mode === 'write') ?? (mode === 'write' ? others.find((l) => l.mode === 'read') : undefined)
+    if (!held) return null
+    const conflict: FileConflict = {
+      path: norm,
+      requestedByRunId: runId,
+      requestedMode: mode,
+      conflictingRunId: held.runId,
+      conflictingMode: held.mode,
+      type: mode === 'read' ? 'read-write' : held.mode === 'write' ? 'write-write' : 'write-read'
     }
-
-    if (mode === 'read') {
-      const writeLease = existing.find((l) => l.runId !== runId && l.mode === 'write')
-      if (writeLease) {
-        const conflict: FileConflict = {
-          path: norm,
-          requestedByRunId: runId,
-          requestedMode: mode,
-          conflictingRunId: writeLease.runId,
-          conflictingMode: writeLease.mode,
-          type: 'read-write'
-        }
-        this.recordConflict(conflict)
-        return conflict
-      }
-    }
-
-    return null
+    this.recordConflict(conflict)
+    return conflict
   }
 
   /**
-   * Acquire a file lease for a run.
+   * Acquire a file lease for a run. `path` is the normalized path; for a granted write, `readers` are the other runs whose
+   * copy of the file it makes stale.
    */
-  acquire(runId: string, filePath: string, mode: FileMode, cwd?: string): { conflict: FileConflict | null } {
+  acquire(runId: string, filePath: string, mode: FileMode, cwd?: string, exempt?: (runId: string) => boolean): { conflict: FileConflict | null; path: string; readers: string[] } {
     const norm = this.normalize(filePath, cwd)
-    const conflict = this.checkNormalizedConflict(runId, norm, mode)
+    const conflict = this.checkNormalizedConflict(runId, norm, mode, exempt)
 
     if (conflict?.type === 'write-write') {
-      return { conflict }
+      return { conflict, path: norm, readers: [] }
     }
+    const readers = mode === 'write' ? (this.leases.get(norm) ?? []).filter((l) => l.runId !== runId && l.mode === 'read').map((l) => l.runId) : []
 
     const list = this.leases.get(norm) ?? []
     const existingIndex = list.findIndex((l) => l.runId === runId)
@@ -133,7 +102,7 @@ class ConcurrencyTracker {
     }
     runSet.add(norm)
 
-    return { conflict }
+    return { conflict, path: norm, readers }
   }
 
   /**

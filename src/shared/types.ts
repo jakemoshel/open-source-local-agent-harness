@@ -4,7 +4,7 @@ export type ProviderId = 'claude' | 'codex'
 export type RunStatus = 'queued' | 'running' | 'awaiting_approval' | 'succeeded' | 'failed' | 'cancelled'
 
 /** 'bench' runs come from scripts/bench.mjs; like 'agent', they never count as the user speaking (memory, reflection). */
-export type RunTrigger = 'ui' | 'schedule' | 'slack' | 'imessage' | 'agent' | 'imported' | 'bench'
+export type RunTrigger = 'ui' | 'schedule' | 'slack' | 'imessage' | 'agent' | 'imported' | 'bench' | 'webhook' | 'mcp'
 
 export interface Run {
   id: string
@@ -27,6 +27,16 @@ export interface Run {
   finishedAt: number | null
 }
 
+/** Compact run projection for QuickPanel lists (avoids transferring prompt, result, error, and usage). */
+export interface RunSummary {
+  id: string
+  title: string
+  provider: ProviderId
+  status: RunStatus
+  createdAt: number
+  startedAt: number | null
+}
+
 export interface RunUsage {
   inputTokens: number
   outputTokens: number
@@ -36,6 +46,17 @@ export interface RunUsage {
   turns?: number
   /** Latency from the run asking its provider to start to the first output (text, thinking or tool call). */
   firstOutputMs?: number
+  queuedMs?: number
+  prepMs?: number
+  warmHit?: boolean
+  /** Provider launch to ready handshake; unavailable if the provider does not report it. */
+  spawnMs?: number
+  /** Time from the provider start to the existing MCP readiness signal. */
+  mcpReadyMs?: number
+  totalMs?: number
+  /** Time from run completion to acceptance by Messages, not delivery to the device. */
+  deliveredMs?: number
+  runPath?: 'casual' | 'prepped' | 'standard'
 }
 
 export type RunEventType =
@@ -64,27 +85,6 @@ export interface LiveDelta {
   text: string
 }
 
-export type SafeguardAction = 'allow' | 'ask' | 'deny'
-
-export interface SafeguardRule {
-  id: string
-  tool: string
-  match?: string
-  action: SafeguardAction
-  note?: string
-  whole?: boolean
-}
-
-export interface Safeguards {
-  defaultAction: SafeguardAction
-  rules: SafeguardRule[]
-  approvalTimeoutSec: number
-  codex: {
-    sandboxMode: 'read-only' | 'workspace-write' | 'danger-full-access'
-    networkAccess: boolean
-  }
-}
-
 export interface Approval {
   id: string
   runId: string
@@ -96,6 +96,13 @@ export interface Approval {
   resolvedAt: number | null
 }
 
+export type WatchMatch = { operator: 'contains'; value: string } | { operator: 'equals'; value: string | number | boolean | null } | { operator: 'nonempty' }
+export type WatchCondition = (
+  | { source: 'url'; url: string }
+  | { source: 'op'; op: 'calendar_events' | 'meetings_list' | 'meetings_search'; args?: Record<string, unknown> }
+  | { source: 'mcp'; server: string; tool: string; args?: Record<string, unknown> }
+) & { path?: string; match: WatchMatch }
+
 export interface Schedule {
   id: string
   name: string
@@ -104,6 +111,14 @@ export interface Schedule {
   /** One-off job: fires once at this ISO 8601 time, then disables itself. Takes precedence over cron. */
   runAt?: string
   timezone?: string
+  kind?: 'reminder' | 'cron' | 'watch' | 'loop'
+  windowMinutes?: number
+  wakingHoursOnly?: boolean
+  heartbeat?: boolean
+  condition?: WatchCondition
+  expiresAt?: string
+  outcomeNote?: string
+  loop?: { startsAt: string; endsAt: string; cadenceMinutes: number }
   prompt: string
   op?: string
   opArgs?: Record<string, unknown>
@@ -150,17 +165,24 @@ export interface ModelOption {
 }
 
 export interface HarnessConfig {
+  dailyLuna?: boolean
+  /** The first Luna turn after local midnight starts a fresh session with this compact recap of recent transcript turns. Independent of memory.recap and the memory files. */
+  dailyLunaRecap: { enabled: boolean; maxTurns: number; maxChars: number }
+  explicitReplies?: boolean
   defaultProvider: ProviderId
   providers: {
     claude: { model?: string; effort?: ClaudeEffort; loadProjectSettings: boolean; executable?: string }
-    codex: { model?: string; reasoningEffort?: Effort; executable?: string }
+    codex: { model?: string; reasoningEffort?: Effort; executable?: string; warmSessions?: boolean }
   }
   defaultCwd?: string
   maxConcurrentRuns: number
   maxRunMinutes: number
   /** Retry on the other subscription when one hits its usage limit or loses its login. */
   failover: boolean
+  cliAutoUpdate?: boolean
   mcpSharing: boolean
+  /** Keep at most one idle pre-warmed CLI standby per provider for recently seen cold-start configurations. */
+  standbyPool?: boolean
   retentionDays: number
   memory: {
     soulFile: string
@@ -180,11 +202,11 @@ export interface HarnessConfig {
   skillsDir: string
   gateways: {
     idleResetMinutes: number
-    slack: { enabled: boolean; allowedUsers: string[]; provider?: ProviderId; cwd?: string; replyInThread: boolean; meetingChannels: string[] }
+    messageBatchMs?: number
+    slack: { enabled: boolean; provider?: ProviderId; cwd?: string; replyInThread: boolean; meetingChannels: string[] }
     imessage: {
       enabled: boolean
       backend: 'bluebubbles' | 'messages'
-      allowedHandles: string[]
       provider?: ProviderId
       cwd?: string
       pollMs: number
@@ -195,13 +217,15 @@ export interface HarnessConfig {
   }
   notifications?: { scheduleCompletions: boolean; imessageTarget?: string }
   timezone: string
-  ui: { launchAtLogin: boolean; keepRunningInTray: boolean; keepAlive: boolean; theme: 'light' | 'dark' | 'system'; onboarded: boolean }
+  wakingHours?: { start: number; end: number }
+  calendar?: { writeTarget?: { calendarId: string; sourceId: string }; excludedAggregationCalendarIds?: string[]; excludedAggregationCalendarNames?: string[] }
+  ui: { launchAtLogin: boolean; keepAlive: boolean; theme: 'light' | 'dark' | 'system' }
   update: { auto: boolean; checkHours: number; sourceDir?: string; branch: string; signingIdentity?: string }
   learning: {
     reflect: boolean
-    minToolCalls: number
-    minTasksBetween: number
-    cooldownHours: number
+    skillNudgeInterval: number
+    reflectFrictionThreshold?: number
+    reflectBatchCron?: string
     curate: boolean
     curateCron: string
   }
@@ -225,7 +249,6 @@ export interface AuthStatus {
 
 /** A subscription sign-in running on the Mac mini that the person finishes in their own browser. */
 export interface ProviderLogin {
-  profile: string
   provider: 'claude' | 'codex'
   state: 'waiting' | 'verifying' | 'connected' | 'failed' | 'expired' | 'cancelled'
   url: string | null

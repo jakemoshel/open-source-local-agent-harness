@@ -26,7 +26,8 @@ export default defineConfig({
         input: {
           boot: resolve('src/main/boot.ts'),
           index: resolve('src/main/index.ts'),
-          'harness-mcp': resolve('src/mcp/harness-mcp.ts')
+          'harness-mcp': resolve('src/mcp/harness-mcp.ts'),
+          'doctor-db-worker': resolve('src/main/doctor-db-worker.mjs')
         }
       }
     }
@@ -38,6 +39,15 @@ export default defineConfig({
   },
   renderer: {
     plugins: [react(), tailwindcss()],
-    resolve: { alias: { ...alias, '@': resolve('src/renderer/src') } }
+    resolve: { alias: { ...alias, '@': resolve('src/renderer/src') } },
+    build: {
+      minify: 'esbuild',
+      rollupOptions: {
+        input: {
+          index: resolve('src/renderer/index.html'),
+          quick: resolve('src/renderer/quick.html')
+        }
+      }
+    }
   }
 })

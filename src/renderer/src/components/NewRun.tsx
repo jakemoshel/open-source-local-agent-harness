@@ -38,6 +38,8 @@ export function NewRunModal({ open, onClose, preset }: { open: boolean; onClose:
   useEffect(() => {
     if (!open) return
     setProvider(preset?.provider ?? config?.defaultProvider ?? 'claude')
+    setModel('')
+    setEffort('')
     setCwd(preset?.cwd ?? '')
     const t = setTimeout(() => ref.current?.focus(), 30)
     return () => clearTimeout(t)

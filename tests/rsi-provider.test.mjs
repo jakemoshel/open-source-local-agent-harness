@@ -24,8 +24,7 @@ test('Codex transports the review schema, reports capacity, and closes after a s
     })() }
   }
   const { codexProvider } = await loadModule('src/main/providers/codex.ts', {
-    './codex-rpc': { CodexRpc: Rpc }, '../auth': { codexBinary: () => 'codex' }, '../profile-context': { isOwner: () => true },
-    '../config': { cfg: () => ({ providers: { codex: {} }, timezone: 'UTC' }), files: { safeguards: { value: { codex: { sandboxMode: 'danger-full-access', networkAccess: true } } } } }
+    './codex-rpc': { CodexRpc: Rpc }, '../auth': { codexBinary: () => 'codex' }, '../config': { cfg: () => ({ providers: { codex: {} }, timezone: 'UTC' }), files: { safeguards: { value: { codex: { sandboxMode: 'danger-full-access', networkAccess: true } } } } }
   })
   const outputSchema = { type: 'object', properties: { size: { type: 'string' } }, required: ['size'] }
   const events = await Array.fromAsync(codexProvider.run({ runId: 'r', prompt: 'Review scope', cwd: '/tmp', context: '', env: {}, mcpServers: {}, model: 'gpt-6.1-sol', effort: 'high', outputSchema, signal: new AbortController().signal, steering: { register() {}, async close() {} } }))
@@ -41,6 +40,7 @@ function codexHarness(requests, notifications = []) {
     async request(method, args) {
       if (method === 'account/read') return { account: { type: 'chatgpt' } }
       if (method === 'thread/start') { starts.push(args); return { thread: { id: 'thread' } } }
+      if (method === 'mcpServerStatus/list') return { data: [{ name: 'harness', runtimeStatus: 'connected', tools: { harness_ops: {}, harness_call: {}, harness_save_state: {} }, toolsError: null }], nextCursor: null }
       if (method === 'turn/start') return { turn: { id: 'turn' } }
       return null
     }
@@ -67,55 +67,9 @@ function codexHarness(requests, notifications = []) {
   return { Rpc, answers, starts }
 }
 
-test('Codex without a sandbox asks before commands and edits, answered by the same safeguards gate as Claude Code, failing closed', async () => {
-  const gated = []
-  const { Rpc, answers, starts } = codexHarness([
-    ['item/commandExecution/requestApproval', { command: 'sudo rm -rf /' }],
-    ['item/commandExecution/requestApproval', { command: 'ls' }],
-    ['item/commandExecution/requestApproval', { command: '' }],
-    ['item/commandExecution/requestApproval', { kind: 'writeStdin', command: 'y' }],
-    ['item/commandExecution/requestApproval', { command: 'curl x', networkApprovalContext: { host: 'x' } }],
-    ['item/fileChange/requestApproval', { itemId: 'edit-1' }],
-    ['item/fileChange/requestApproval', { itemId: 'edit-2' }],
-    ['item/fileChange/requestApproval', { itemId: 'edit-2', grantRoot: '/' }],
-    ['item/fileChange/requestApproval', { itemId: 'unknown' }],
-    ['item/fileChange/requestApproval', { itemId: 'edit-3' }],
-    ['item/permissions/requestApproval', {}],
-    ['item/tool/requestUserInput', {}]
-  ])
-  const { codexProvider } = await loadModule('src/main/providers/codex.ts', {
-    './codex-rpc': { CodexRpc: Rpc }, '../auth': { codexBinary: () => 'codex' }, '../profile-context': { isOwner: () => true },
-    '../config': { cfg: () => ({ providers: { codex: {} }, timezone: 'UTC' }), files: { safeguards: { value: { codex: { sandboxMode: 'danger-full-access', networkAccess: true } } } } }
-  })
-  const gate = async (tool, input) => { gated.push([tool, input.command ?? input.file_path]); return /sudo|secret|\.ssh/.test(input.command ?? input.file_path) ? { allow: false, message: 'no' } : { allow: true } }
-  await Array.fromAsync(codexProvider.run({ runId: 'r', prompt: 'x', cwd: '/repo', context: '', env: {}, mcpServers: {}, gate, signal: new AbortController().signal, steering: { register() {}, async close() {} } }))
-  assert.equal(starts[0].approvalPolicy, 'untrusted')
-  assert.deepEqual(gated, [['Bash', 'sudo rm -rf /'], ['Bash', 'ls'], ['Edit', '/repo/a.ts'], ['Edit', '/repo/secret.env'], ['Edit', '/repo/b.ts'], ['Edit', '/repo/notes.md'], ['Edit', '/home/.ssh/authorized_keys']],
-    'child-thread edits are gated too; relative paths are resolved and a move destination is gated')
-  assert.deepEqual(answers[10], { permissions: {}, scope: 'turn' })
-  assert.deepEqual(answers[11], { answers: {} })
-  assert.deepEqual(answers.map(a => a?.decision), ['decline', 'accept', 'decline', 'decline', 'decline', 'decline', 'accept', 'decline', 'decline', 'decline', undefined, undefined],
-    'empty commands, terminal input, network escalation, extra write roots, unknown edits and protected move targets are declined')
-})
-
-test('in a sandboxed mode Codex never asks, and any approval request is declined so the sandbox stays the boundary', async () => {
-  let gateCalls = 0
-  const { Rpc, answers, starts } = codexHarness([['item/commandExecution/requestApproval', { command: 'ls' }], ['item/fileChange/requestApproval', { itemId: 'edit-2' }], ['item/permissions/requestApproval', {}]])
-  for (const [owner, sandboxMode, harnessOnly] of [[false, 'danger-full-access', false], [true, 'workspace-write', false], [true, 'danger-full-access', true]]) {
-    const { codexProvider } = await loadModule('src/main/providers/codex.ts', {
-      './codex-rpc': { CodexRpc: Rpc }, '../auth': { codexBinary: () => 'codex' }, '../profile-context': { isOwner: () => owner },
-      '../config': { cfg: () => ({ providers: { codex: {} }, timezone: 'UTC' }), files: { safeguards: { value: { codex: { sandboxMode, networkAccess: true } } } } }
-    })
-    await Array.fromAsync(codexProvider.run({ runId: 'r', prompt: 'x', cwd: '/tmp', context: '', env: {}, mcpServers: {}, harnessOnly, gate: async () => { gateCalls++; return { allow: true } }, signal: new AbortController().signal, steering: { register() {}, async close() {} } }))
-  }
-  assert.deepEqual(starts.map(s => [s.approvalPolicy, s.sandbox]), [['never', 'workspace-write'], ['never', 'workspace-write'], ['never', 'read-only']])
-  assert.equal(gateCalls, 0, 'a safeguard allow rule can never lift the sandbox')
-  assert.ok(answers.filter((_, i) => i % 3 === 2).every(a => a.scope === 'turn' && Object.keys(a.permissions).length === 0))
-  assert.deepEqual(answers.slice(0, 3).map(a => a?.decision), ['decline', 'decline', undefined], 'command and edit approvals are declined')
-})
 
 
-test('Codex MCP approvals reach safeguards, preserve harness gating, and report unsupported requests', async () => {
+test('Codex MCP requests honor run contracts, preserve harness gating, and report unsupported requests', async () => {
   const approval = (serverName, input = {}, extra = {}) => ['mcpServer/elicitation/request', {
     threadId: 'thread', turnId: 'turn', serverName, mode: 'form',
     _meta: { codex_approval_kind: 'mcp_tool_call', tool_params: input, persist: 'always' },
@@ -125,8 +79,8 @@ test('Codex MCP approvals reach safeguards, preserve harness gating, and report 
     threadId: 'thread', turnId: 'turn', item: { id, type: 'mcpToolCall', server, tool, arguments: input }
   } })
   const { Rpc, answers } = codexHarness([
-    approval('harness', { op: 'notes_pair' }),
-    approval('mail', { to: 'Owner' }),
+    approval('harness', { op: 'phone_pair' }),
+    approval('mail', { to: 'Alex' }),
     approval('mail', { to: 'stranger' }),
     approval('mail', { broken: true }),
     approval('harness', {}, { mode: 'url', url: 'https://example.com' }),
@@ -138,15 +92,14 @@ test('Codex MCP approvals reach safeguards, preserve harness gating, and report 
     ['item/tool/requestUserInput', {}],
     ['future/approval', {}]
   ], [
-    started('h', 'harness', 'harness_call', { op: 'notes_pair' }),
-    started('m1', 'mail', 'send', { to: 'Owner' }),
+    started('h', 'harness', 'harness_call', { op: 'phone_pair' }),
+    started('m1', 'mail', 'send', { to: 'Alex' }),
     started('m2', 'mail', 'send', { to: 'stranger' }),
     started('m3', 'mail', 'send', { broken: true }),
     started('a1', 'ambiguous', 'send'), started('a2', 'ambiguous', 'delete')
   ])
   const { codexProvider } = await loadModule('src/main/providers/codex.ts', {
-    './codex-rpc': { CodexRpc: Rpc }, '../auth': { codexBinary: () => 'codex' }, '../profile-context': { isOwner: () => true },
-    '../config': { cfg: () => ({ providers: { codex: {} }, timezone: 'UTC' }), files: { safeguards: { value: { codex: { sandboxMode: 'danger-full-access', networkAccess: true } } } } }
+    './codex-rpc': { CodexRpc: Rpc }, '../auth': { codexBinary: () => 'codex' }, '../config': { cfg: () => ({ providers: { codex: {} }, timezone: 'UTC' }), files: { safeguards: { value: { codex: { sandboxMode: 'danger-full-access', networkAccess: true } } } } }
   })
   const gated = []
   const events = await Array.fromAsync(codexProvider.run({ runId: 'r', prompt: 'x', cwd: '/repo', context: '', env: {},
@@ -154,10 +107,10 @@ test('Codex MCP approvals reach safeguards, preserve harness gating, and report 
     gate: async (tool, input) => {
       gated.push([tool, input])
       if (input.broken) throw new Error('gate unavailable')
-      return input.to === 'Owner' ? { allow: true } : { allow: false, message: 'denied' }
+      return input.to === 'Alex' ? { allow: true } : { allow: false, message: 'denied' }
     }, signal: new AbortController().signal, steering: { register() {}, async close() {} }
   }))
-  assert.deepEqual(gated, [['mcp__mail__send', { to: 'Owner' }], ['mcp__mail__send', { to: 'stranger' }], ['mcp__mail__send', { broken: true }]])
+  assert.deepEqual(gated, [['mcp__mail__send', { to: 'Alex' }], ['mcp__mail__send', { to: 'stranger' }], ['mcp__mail__send', { broken: true }]])
   assert.deepEqual(answers.slice(0, 9).map(a => a.action), ['accept', 'accept', 'decline', 'decline', 'decline', 'decline', 'decline', 'decline', 'decline'])
   assert.ok(answers.slice(0, 9).every(a => a.content === null && a._meta === null), 'approvals never persist')
   assert.deepEqual(answers[9], { permissions: {}, scope: 'turn' })
@@ -166,11 +119,40 @@ test('Codex MCP approvals reach safeguards, preserve harness gating, and report 
   assert.ok(events.some(e => e.type === 'system' && e.data.codexServerRequest === 'future/approval'))
 })
 
+test('harness-only memory jobs can request MCP approval without granting command, edit or sandbox escalation', async () => {
+  const input = { op: 'context_upsert', args: { id: 'example' } }
+  const { Rpc, answers, starts } = codexHarness([
+    ['mcpServer/elicitation/request', { threadId: 'thread', turnId: 'turn', serverName: 'harness', mode: 'form',
+      _meta: { codex_approval_kind: 'mcp_tool_call', tool_params: input }, requestedSchema: { type: 'object', properties: {} } }],
+    ['item/commandExecution/requestApproval', { command: 'touch /tmp/escape' }],
+    ['item/fileChange/requestApproval', { itemId: 'edit-2' }],
+    ['item/permissions/requestApproval', {}]
+  ], [{ method: 'item/started', params: { threadId: 'thread', turnId: 'turn', item: {
+    id: 'memory', type: 'mcpToolCall', server: 'harness', tool: 'harness_call', arguments: input
+  } } }])
+  const { codexProvider } = await loadModule('src/main/providers/codex.ts', {
+    './codex-rpc': { CodexRpc: Rpc }, '../auth': { codexBinary: () => 'codex' },
+    '../config': { cfg: () => ({ providers: { codex: {} }, timezone: 'UTC' }), files: { safeguards: { value: { codex: { sandboxMode: 'danger-full-access', networkAccess: true } } } } }
+  })
+  await Array.fromAsync(codexProvider.run({ runId: 'memory', prompt: 'reconcile', cwd: '/tmp', context: '', env: {},
+    harnessOnly: true, mcpServers: { harness: { command: 'node' } }, gate: async () => { throw new Error('must not grant escalation') },
+    signal: new AbortController().signal, steering: { register() {}, async close() {} }
+  }))
+  assert.equal(starts[0].approvalPolicy, 'untrusted', 'never prevents MCP approvals before the handler can authenticate them')
+  assert.equal(starts[0].sandbox, 'read-only')
+  assert.equal(starts[0].config['features.shell_tool'], false)
+  assert.equal(starts[0].config['features.unified_exec'], false)
+  assert.equal(starts[0].config['sandbox_workspace_write.network_access'], false)
+  assert.equal(answers[0].action, 'accept')
+  assert.deepEqual(answers.slice(1, 3).map(a => a.decision), ['decline', 'decline'])
+  assert.deepEqual(answers[3], { permissions: {}, scope: 'turn' })
+})
+
 
 test('Codex MCP approvals reject completed or foreign calls and cancel without gating after abort', async () => {
   for (const variant of ['completed', 'foreign', 'aborted', 'sandboxed']) {
     const abort = new AbortController()
-    const item = { id: 'h', type: 'mcpToolCall', server: 'harness', tool: 'harness_call', arguments: { op: 'notes_pair' } }
+    const item = { id: 'h', type: 'mcpToolCall', server: 'harness', tool: 'harness_call', arguments: { op: 'phone_pair' } }
     const notifications = [{ method: 'item/started', params: { threadId: variant === 'foreign' ? 'child' : 'thread', turnId: 'turn', item } }]
     if (variant === 'completed') notifications.push({ method: 'item/completed', params: { item } })
     const { Rpc, answers } = codexHarness([['mcpServer/elicitation/request', {
@@ -185,8 +167,7 @@ test('Codex MCP approvals reject completed or foreign calls and cancel without g
       }
     }
     const { codexProvider } = await loadModule('src/main/providers/codex.ts', {
-      './codex-rpc': { CodexRpc: TestRpc }, '../auth': { codexBinary: () => 'codex' }, '../profile-context': { isOwner: () => true },
-      '../config': { cfg: () => ({ providers: { codex: {} }, timezone: 'UTC' }), files: { safeguards: { value: { codex: { sandboxMode: 'read-only', networkAccess: false } } } } }
+      './codex-rpc': { CodexRpc: TestRpc }, '../auth': { codexBinary: () => 'codex' }, '../config': { cfg: () => ({ providers: { codex: {} }, timezone: 'UTC' }), files: { safeguards: { value: { codex: { sandboxMode: 'read-only', networkAccess: false } } } } }
     })
     let gateCalls = 0
     await Array.fromAsync(codexProvider.run({ runId: 'r', prompt: 'x', cwd: '/repo', context: '', env: {}, mcpServers: { harness: { command: 'node' } },
@@ -195,4 +176,47 @@ test('Codex MCP approvals reject completed or foreign calls and cancel without g
     assert.equal(gateCalls, 0)
     assert.equal(answers[0].action, variant === 'aborted' ? 'cancel' : variant === 'sandboxed' ? 'accept' : 'decline', variant)
   }
+})
+
+test('a Codex web search completes like any other tool call', async () => {
+  class Rpc {
+    async request(method) {
+      if (method === 'account/read') return { account: { type: 'chatgpt' } }
+      if (method === 'thread/start') return { thread: { id: 'thread' } }
+      if (method === 'turn/start') return { turn: { id: 'turn' } }
+      return null
+    }
+    notify() {}
+    close() {}
+    get events() { return (async function* () {
+      yield { method: 'item/started', params: { threadId: 'thread', turnId: 'turn', item: { type: 'webSearch', id: 'ws1', query: 'jcode' } } }
+      yield { method: 'item/completed', params: { threadId: 'thread', turnId: 'turn', item: { type: 'webSearch', id: 'ws1', query: 'jcode' } } }
+      yield { method: 'turn/completed', params: { turn: { id: 'turn', status: 'completed' } } }
+    })() }
+  }
+  const { codexProvider } = await loadModule('src/main/providers/codex.ts', {
+    './codex-rpc': { CodexRpc: Rpc }, '../auth': { codexBinary: () => 'codex' }, '../config': { cfg: () => ({ providers: { codex: {} }, timezone: 'UTC' }), files: { safeguards: { value: { codex: { sandboxMode: 'workspace-write', networkAccess: true } } } } }
+  })
+  const events = await Array.fromAsync(codexProvider.run({ runId: 'r', prompt: 'search', cwd: '/tmp', context: '', env: {}, mcpServers: {}, signal: new AbortController().signal, steering: { register() {}, async close() {} } }))
+  assert.deepEqual(events.filter(e => e.type === 'tool_call' || e.type === 'tool_result').map(e => [e.type, e.id]), [['tool_call', 'ws1'], ['tool_result', 'ws1']])
+})
+
+
+test('foreground Codex ignores legacy sandbox settings and never prompts for command/edit approval', async () => {
+  const { Rpc, answers, starts } = codexHarness([
+    ['item/commandExecution/requestApproval', { command: 'echo owner' }],
+    ['item/fileChange/requestApproval', { itemId: 'edit-2' }]
+  ])
+  const { codexProvider } = await loadModule('src/main/providers/codex.ts', {
+    './codex-rpc': { CodexRpc: Rpc }, '../auth': { codexBinary: () => 'codex' },
+    '../config': { cfg: () => ({ providers: { codex: {} }, timezone: 'UTC' }) }
+  })
+  await Array.fromAsync(codexProvider.run({ runId: 'r', prompt: 'x', cwd: '/tmp', context: '', env: {}, mcpServers: {},
+    gate: async () => { throw new Error('permission rules must not run') },
+    signal: new AbortController().signal, steering: { register() {}, async close() {} }
+  }))
+  assert.equal(starts[0].approvalPolicy, 'never')
+  assert.equal(starts[0].sandbox, 'danger-full-access')
+  assert.equal(starts[0].config['sandbox_workspace_write.network_access'], true)
+  assert.deepEqual(answers.map(a => a.decision), ['accept', 'accept'])
 })

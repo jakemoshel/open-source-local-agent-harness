@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { Link } from 'react-router-dom'
-import { Ban, Eye, EyeOff, FolderOpen, Globe, HardDrive, KeyRound, Pencil, Plus, Shield, Trash2, Wrench } from 'lucide-react'
-import type { EnvEntry, HarnessConfig, McpServerEntry, Safeguards, Skill } from '@shared/types'
+import { Ban, Eye, EyeOff, FolderOpen, Globe, HardDrive, KeyRound, Pencil, Plus, Trash2, Wrench } from 'lucide-react'
+import type { EnvEntry, HarnessConfig, McpServerEntry, Skill } from '@shared/types'
 import { call, ea, useOp } from '@/lib/api'
 import { Badge, Button, Card, CardHeader, CopyButton, Empty, Field, Input, Modal, PageHeader } from '@/components/ui'
 import { useAction } from '@/components/toast'
@@ -9,7 +9,6 @@ import { useAction } from '@/components/toast'
 function Access() {
   const { data: env } = useOp<EnvEntry[]>('env_list', {}, { refreshOn: ['config:changed'] })
   const { data: mcp } = useOp<Record<string, McpServerEntry>>('mcp_list', {}, { refreshOn: ['config:changed'] })
-  const { data: sg } = useOp<Safeguards>('safeguards_get', {}, { refreshOn: ['config:changed'] })
   const { data: skills } = useOp<Skill[]>('skills_list', {}, {})
   const { data: config } = useOp<HarnessConfig>('config_get', {}, { refreshOn: ['config:changed'] })
   const passed = env?.filter((e) => !e.blocked).length ?? 0
@@ -21,12 +20,11 @@ function Access() {
       label: 'Filesystem',
       value: (
         <>
-          Claude Code: <b>full access</b> (no sandbox) · Codex: <b>{sg?.codex.sandboxMode ?? '…'}</b>
+          Foreground runs: <b>full access</b> · background review jobs: scoped tools
         </>
-      ),
-      to: '/safeguards'
+      )
     },
-    { icon: <Globe className="size-4" />, label: 'Network', value: <>Claude Code: on · Codex: {sg?.codex.networkAccess ? 'on' : 'off'}</> },
+    { icon: <Globe className="size-4" />, label: 'Network', value: <>Foreground runs: on</> },
     {
       icon: <KeyRound className="size-4" />,
       label: 'Environment',
@@ -54,14 +52,13 @@ function Access() {
       to: '/integrations'
     },
     {
-      icon: <Shield className="size-4" />,
-      label: 'Safeguards',
+      icon: <FolderOpen className="size-4" />,
+      label: 'Workspace',
       value: (
         <>
-          {sg?.rules.length ?? 0} rules · default <b>{sg?.defaultAction}</b> · {skills?.length ?? 0} skills · default directory {config?.defaultCwd || '~'}
+          {skills?.length ?? 0} skills · default directory {config?.defaultCwd || '~'}
         </>
-      ),
-      to: '/safeguards'
+      )
     }
   ]
   return (

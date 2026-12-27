@@ -17,7 +17,6 @@ function fakeGateway(name, log, startImpl = async () => {}) {
 async function loadGateways(conf, slackStart) {
   const log = [], bus = new EventEmitter()
   const m = await loadModule('src/main/gateways/index.ts', {
-    '../profile-context': { isOwner: () => true, OWNER_ID: 'owner', withProfile: (_, fn) => fn() },
     '../bus': { bus },
     '../config': { cfg: () => ({ gateways: conf }) },
     './slack': { createSlack: () => fakeGateway('slack', log, slackStart) },
@@ -71,10 +70,9 @@ test('Slack start gives up when Socket Mode never connects and closes the late c
       '@slack/bolt': { App, LogLevel: { ERROR: 'error' } },
       '../config': { cfg: () => ({ gateways: { slack: { enabled: true, meetingChannels: [] } } }) },
       '../env': { readEnvFile: () => ({ SLACK_BOT_TOKEN: 'xoxb', SLACK_APP_TOKEN: 'xapp' }) },
-      '../db': { audit() {} },
+      '../db': { audit() {}, kvGet: () => null, kvSet() {} },
       '../meetings': { archiveMeeting() {}, readMeetingNotes() {} },
-      './commands': { handleInbound() {} },
-      '../profiles': { profileForSender() {} }
+      './commands': { handleInbound() {} }
     })
     const gw = m.createSlack(() => {})
     await gw.start()
@@ -86,4 +84,11 @@ test('Slack start gives up when Socket Mode never connects and closes the late c
     await tick()
     assert.equal(apps[0].stopped, stopsBefore + 1, 'a connection that opens after being replaced is closed')
   } finally { globalThis.setTimeout = realSetTimeout }
+})
+
+test('reply bubbles preserve fenced code and cap overflow', async () => {
+  const { bubbles } = await loadModule('src/main/gateways/types.ts')
+  assert.deepEqual(bubbles('one\n\ntwo\n\nthree\n\nfour'), ['one', 'two', 'three\n\nfour'])
+  assert.deepEqual(bubbles('intro\n\n```ts\nconst a = 1\n\nconst b = 2\n```\n\ndone'), ['intro', '```ts\nconst a = 1\n\nconst b = 2\n```', 'done'])
+  assert.deepEqual(bubbles('hello'), ['hello'])
 })

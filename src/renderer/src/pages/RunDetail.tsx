@@ -1,16 +1,18 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { memo, useEffect, useMemo, useRef, useState } from 'react'
 import { Link, useNavigate, useParams } from 'react-router-dom'
-import ReactMarkdown from 'react-markdown'
+import ReactMarkdown, { type Components } from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import { ArrowLeft, Brain, ChevronRight, CircleAlert, CircleCheck, CornerDownLeft, FolderOpen, RotateCcw, ShieldAlert, Snowflake, Square, TerminalSquare, Wrench } from 'lucide-react'
 import type { LiveDelta, Run, RunEvent } from '@shared/types'
 import { call, ea, useBus, useOp } from '@/lib/api'
-import { clockTime, duration, shortPath, tokens } from '@/lib/format'
+import { syncMatchesChannels } from '@/lib/op-refresh'
+import { duration, shortPath, tokens } from '@/lib/format'
 import { cx } from '@/lib/cx'
 import { ProviderLabel } from '@/components/NewRun'
+import { Logs } from '@/components/RunLogs'
 import { TriggerLabel } from '@/components/RunsTable'
 import { Badge, Button, Card, CopyButton, Segmented, Spinner, Status, Textarea } from '@/components/ui'
-import { useAction } from '@/components/toast'
+import { useAction, useToast } from '@/components/toast'
 
 export const ACTIVE = new Set(['queued', 'running', 'awaiting_approval'])
 
@@ -30,11 +32,23 @@ export type Block =
   | { kind: 'error'; ev: RunEvent }
   | { kind: 'system'; ev: RunEvent }
 
-export function toBlocks(events: RunEvent[]): Block[] {
-  const blocks: Block[] = []
-  const tools = new Map<string, Block & { kind: 'tool' }>()
-  const approvals = new Map<string, Block & { kind: 'approval' }>()
-  for (const ev of events) {
+export interface RunEventStore {
+  readonly events: RunEvent[]
+  readonly blocks: Block[]
+  readonly version: number
+  append: (ev: RunEvent) => boolean
+  merge: (fetched: RunEvent[]) => boolean
+}
+
+export function createRunEventStore(): RunEventStore {
+  let events: RunEvent[] = []
+  let blocks: Block[] = []
+  let version = 0
+  const seen = new Set<number>()
+  const tools = new Map<string, number>()
+  const approvals = new Map<string, number>()
+
+  const applyEvent = (ev: RunEvent) => {
     switch (ev.type) {
       case 'user':
       case 'text':
@@ -44,49 +58,157 @@ export function toBlocks(events: RunEvent[]): Block[] {
         blocks.push({ kind: ev.type, ev } as Block)
         break
       case 'tool_call': {
-        const b = { kind: 'tool' as const, call: ev }
-        tools.set(String(ev.data.id), b)
-        blocks.push(b)
+        tools.set(String(ev.data.id), blocks.length)
+        blocks.push({ kind: 'tool', call: ev })
         break
       }
       case 'tool_result': {
-        const b = tools.get(String(ev.data.id))
-        if (b) b.result = ev
-        else blocks.push({ kind: 'tool', call: { ...ev, type: 'tool_call', data: { id: ev.data.id, name: 'tool', input: {} } }, result: ev })
+        const idx = tools.get(String(ev.data.id))
+        if (idx !== undefined) {
+          const existing = blocks[idx] as Block & { kind: 'tool' }
+          blocks[idx] = { ...existing, result: ev }
+        } else {
+          blocks.push({ kind: 'tool', call: { ...ev, type: 'tool_call', data: { id: ev.data.id, name: 'tool', input: {} } }, result: ev })
+        }
         break
       }
       case 'approval': {
         const id = String(ev.data.approvalId ?? `${ev.seq}`)
-        const existing = approvals.get(id)
-        if (existing) existing.ev = { ...existing.ev, data: { ...existing.ev.data, ...ev.data } }
-        else {
-          const b = { kind: 'approval' as const, ev }
-          approvals.set(id, b)
-          blocks.push(b)
+        const idx = approvals.get(id)
+        if (idx !== undefined) {
+          const existing = blocks[idx] as Block & { kind: 'approval' }
+          blocks[idx] = { kind: 'approval', ev: { ...existing.ev, data: { ...existing.ev.data, ...ev.data } } }
+        } else {
+          approvals.set(id, blocks.length)
+          blocks.push({ kind: 'approval', ev })
         }
         break
       }
     }
   }
-  return blocks
+
+  const rebuild = () => {
+    blocks = []
+    tools.clear()
+    approvals.clear()
+    for (const ev of events) applyEvent(ev)
+  }
+
+  return {
+    get events() { return events },
+    get blocks() { return blocks },
+    get version() { return version },
+    append(ev: RunEvent) {
+      if (seen.has(ev.seq)) return false
+      seen.add(ev.seq)
+      if (events.length === 0 || ev.seq > events[events.length - 1].seq) {
+        events.push(ev)
+        applyEvent(ev)
+      } else {
+        events.push(ev)
+        events.sort((a, b) => a.seq - b.seq)
+        rebuild()
+      }
+      version++
+      return true
+    },
+    merge(fetched: RunEvent[]) {
+      if (!fetched.length) return false
+      if (events.length === 0) {
+        let inOrder = true
+        for (const ev of fetched) {
+          if (seen.has(ev.seq)) continue
+          seen.add(ev.seq)
+          if (events.length > 0 && ev.seq < events[events.length - 1].seq) inOrder = false
+          events.push(ev)
+          if (inOrder) applyEvent(ev)
+        }
+        if (!inOrder) {
+          events.sort((a, b) => a.seq - b.seq)
+          rebuild()
+        }
+        version++
+        return true
+      }
+      // Persisted history takes precedence on seq collisions (e.g. meeting-privacy archive pointers replace raw live payloads).
+      const fetchedSeen = new Set<number>()
+      const next: RunEvent[] = []
+      for (const ev of fetched) {
+        if (fetchedSeen.has(ev.seq)) continue
+        fetchedSeen.add(ev.seq)
+        next.push(ev)
+      }
+      for (const ev of events) {
+        if (!fetchedSeen.has(ev.seq)) next.push(ev)
+      }
+      next.sort((a, b) => a.seq - b.seq)
+      if (next.length === events.length && next.every((e, i) => e === events[i])) return false
+      events = next
+      seen.clear()
+      for (const ev of events) seen.add(ev.seq)
+      rebuild()
+      version++
+      return true
+    }
+  }
 }
 
-function Markdown({ text }: { text: string }) {
+export function toBlocks(events: RunEvent[]): Block[] {
+  const store = createRunEventStore()
+  store.merge(events)
+  return store.blocks
+}
+
+const REMARK_PLUGINS = [remarkGfm]
+const MD_COMPONENTS: Components = {
+  a: ({ href, children }) => <a href={href} target="_blank" rel="noreferrer">{children}</a>
+}
+
+const Markdown = memo(function Markdown({ text }: { text: string }) {
   return (
     <div className="prose-sm selectable text-[14px]">
-      <ReactMarkdown remarkPlugins={[remarkGfm]} components={{ a: ({ href, children }) => <a href={href} target="_blank" rel="noreferrer">{children}</a> }}>
+      <ReactMarkdown remarkPlugins={REMARK_PLUGINS} components={MD_COMPONENTS}>
         {text}
       </ReactMarkdown>
     </div>
   )
-}
+})
 
-function ToolRow({ b }: { b: Block & { kind: 'tool' } }) {
+export const ToolRow = memo(function ToolRow({ b, active }: { b: Block & { kind: 'tool' }; active: boolean }) {
   const [open, setOpen] = useState(false)
+  const [fetched, setFetched] = useState<{ key: string; output: string | null; error: string | null } | null>(null)
+  const [loading, setLoading] = useState(false)
+  const [retryTick, setRetryTick] = useState(0)
   const name = String(b.call.data.name)
   const input = b.call.data.input
   const err = b.result?.data.isError === true
-  const out = b.result ? String(b.result.data.output ?? '') : ''
+  const omitted = b.result?.data.outputOmitted === true
+  const resultKey = b.result ? `${b.result.runId}:${b.result.seq}` : ''
+  const ready = !omitted || (fetched?.key === resultKey && fetched.error === null)
+  const loadError = omitted && fetched?.key === resultKey ? fetched.error : null
+
+  useEffect(() => {
+    if (!open || !omitted || !b.result) return
+    if (fetched?.key === resultKey && fetched.error === null) return
+    let cancelled = false
+    setLoading(true)
+    void call<RunEvent | null>('runs_event_get', { id: b.result.runId, seq: b.result.seq })
+      .then((ev) => {
+        if (cancelled) return
+        setFetched({ key: resultKey, output: ev ? String(ev.data.output ?? '') : null, error: null })
+      })
+      .catch((e) => {
+        if (cancelled) return
+        setFetched({ key: resultKey, output: null, error: e instanceof Error ? e.message : 'Failed to load output' })
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false)
+      })
+    return () => { cancelled = true }
+  }, [open, omitted, resultKey, retryTick])
+
+  const out = omitted ? (fetched?.key === resultKey ? (fetched.output ?? '') : '') : b.result ? String(b.result.data.output ?? '') : ''
+  const unavailable = omitted && ready && fetched?.output === null
   return (
     <div className="rounded-md border border-line bg-bg">
       <button onClick={() => setOpen(!open)} className="flex w-full items-center gap-2 px-3 py-2 text-left text-[13px] hover:bg-bg-2">
@@ -94,7 +216,8 @@ function ToolRow({ b }: { b: Block & { kind: 'tool' } }) {
         {name === 'Bash' || name === 'shell' ? <TerminalSquare className="size-3.5 shrink-0 text-fg-2" /> : <Wrench className="size-3.5 shrink-0 text-fg-2" />}
         <span className="shrink-0 font-medium">{name.replace(/^mcp__/, '').replace(/__/g, ' · ')}</span>
         <span className="min-w-0 flex-1 truncate font-mono text-xs text-fg-2">{subject(input)}</span>
-        {!b.result ? <Spinner className="size-3.5" /> : err ? <CircleAlert className="size-3.5 text-red" /> : <CircleCheck className="size-3.5 text-green" />}
+        {/* A call cut off by cancellation or a crash never gets a result; it must not spin forever. */}
+        {!b.result ? (active ? <Spinner className="size-3.5" /> : <CircleAlert className="size-3.5 text-fg-3" />) : err ? <CircleAlert className="size-3.5 text-red" /> : <CircleCheck className="size-3.5 text-green" />}
       </button>
       {open && (
         <div className="space-y-2 border-t border-line p-3">
@@ -105,18 +228,31 @@ function ToolRow({ b }: { b: Block & { kind: 'tool' } }) {
           {b.result && (
             <div>
               <div className="mb-1 flex items-center justify-between text-[11px] font-medium tracking-wide text-fg-3 uppercase">
-                Output <CopyButton text={out} />
+                Output {ready && !unavailable && <CopyButton text={out} />}
               </div>
-              <pre className={cx('selectable max-h-96 overflow-auto rounded bg-bg-2 p-2 font-mono text-xs whitespace-pre-wrap', err && 'text-red')}>{out || '(empty)'}</pre>
+              {loading || (!ready && !loadError) ? (
+                <div className="flex items-center gap-2 rounded bg-bg-2 p-2 text-xs text-fg-3">
+                  <Spinner className="size-3.5" /> Loading output…
+                </div>
+              ) : loadError ? (
+                <div className="flex items-center justify-between gap-2 rounded bg-bg-2 p-2 text-xs text-red">
+                  <span className="min-w-0 truncate">{loadError}</span>
+                  <button onClick={() => setRetryTick((n) => n + 1)} className="shrink-0 rounded border border-line px-2 py-0.5 text-fg hover:bg-bg">
+                    Retry
+                  </button>
+                </div>
+              ) : (
+                <pre className={cx('selectable max-h-96 overflow-auto rounded bg-bg-2 p-2 font-mono text-xs whitespace-pre-wrap', err && 'text-red')}>{unavailable ? '(output unavailable)' : out || '(empty)'}</pre>
+              )}
             </div>
           )}
         </div>
       )}
     </div>
   )
-}
+})
 
-function Thinking({ text }: { text: string }) {
+const Thinking = memo(function Thinking({ text }: { text: string }) {
   const [open, setOpen] = useState(false)
   return (
     <button onClick={() => setOpen(!open)} className="flex w-full items-start gap-2 text-left text-[13px] text-fg-3 hover:text-fg-2">
@@ -124,10 +260,9 @@ function Thinking({ text }: { text: string }) {
       <span className={cx('selectable whitespace-pre-wrap', !open && 'line-clamp-1')}>{text}</span>
     </button>
   )
-}
+})
 
-function ApprovalBlock({ ev }: { ev: RunEvent }) {
-  const act = useAction()
+const ApprovalBlock = memo(function ApprovalBlock({ ev }: { ev: RunEvent }) {
   const d = ev.data as { approvalId?: string; tool: string; input?: unknown; status: string; rule?: string | null; auto?: boolean }
   return (
     <div className={cx('flex items-center gap-3 rounded-md border px-3 py-2.5 text-[13px]', d.status === 'pending' ? 'border-purple/40 bg-purple/8' : 'border-line bg-bg')}>
@@ -139,62 +274,79 @@ function ApprovalBlock({ ev }: { ev: RunEvent }) {
         </div>
         {d.input !== undefined && <div className="truncate font-mono text-xs text-fg-2">{subject(d.input)}</div>}
       </div>
-      {d.status === 'pending' && d.approvalId ? (
-        <>
-          <Button size="sm" onClick={() => act(() => call('approvals_resolve', { id: d.approvalId, approve: false }))}>
-            Deny
-          </Button>
-          <Button size="sm" title="Approve, and stop asking about this exact action" onClick={() => act(() => call('approvals_resolve', { id: d.approvalId, approve: true, always: true }))}>
-            Always allow
-          </Button>
-          <Button size="sm" variant="primary" onClick={() => act(() => call('approvals_resolve', { id: d.approvalId, approve: true }))}>
-            Approve
-          </Button>
-        </>
-      ) : (
-        <Badge tone={d.status === 'approved' ? 'green' : 'red'}>{d.auto ? 'blocked by rule' : d.status}</Badge>
-      )}
+      <Badge tone={d.status === 'approved' ? 'green' : 'red'}>{d.status === 'pending' ? 'historical request' : d.status}</Badge>
     </div>
   )
-}
+})
 
-export function Transcript({ blocks, live, active }: { blocks: Block[]; live: string; active: boolean }) {
+const TranscriptBlocks = memo(function TranscriptBlocks({
+  blocks,
+  version: _version,
+  active,
+  hideToolSearch
+}: {
+  blocks: Block[]
+  version?: number
+  active: boolean
+  hideToolSearch?: boolean
+}) {
   return (
-    <div className="space-y-3">
-      {blocks.map((b, i) => {
+    <>
+      {blocks.map((b) => {
         switch (b.kind) {
           case 'user':
             return (
-              <div key={i} className="flex justify-end">
+              <div key={b.ev.seq} className="flex justify-end">
                 <div className="selectable max-w-[80%] rounded-2xl rounded-br-md bg-fg px-4 py-2.5 text-[14px] whitespace-pre-wrap text-bg">{String(b.ev.data.text)}</div>
               </div>
             )
           case 'text':
             return (
-              <div key={i} className="py-1">
+              <div key={b.ev.seq} className="py-1">
                 <Markdown text={String(b.ev.data.text)} />
               </div>
             )
           case 'thinking':
-            return <Thinking key={i} text={String(b.ev.data.text)} />
+            return <Thinking key={b.ev.seq} text={String(b.ev.data.text)} />
           case 'tool':
-            return <ToolRow key={i} b={b} />
+            if (hideToolSearch && b.call.data.name === 'ToolSearch') return null
+            return <ToolRow key={b.call.seq} b={b} active={active} />
           case 'approval':
-            return <ApprovalBlock key={i} ev={b.ev} />
+            return <ApprovalBlock key={b.ev.seq} ev={b.ev} />
           case 'error':
             return (
-              <div key={i} className="selectable rounded-md border border-red/30 bg-red/8 px-3 py-2 font-mono text-xs whitespace-pre-wrap text-red">
+              <div key={b.ev.seq} className="selectable rounded-md border border-red/30 bg-red/8 px-3 py-2 font-mono text-xs whitespace-pre-wrap text-red">
                 {String(b.ev.data.message)}
               </div>
             )
           case 'system':
             return b.ev.data.codexServerRequest ? (
-              <div key={i} className="selectable rounded-md border border-red/30 bg-red/8 px-3 py-2 text-xs whitespace-pre-wrap text-red">
+              <div key={b.ev.seq} className="selectable rounded-md border border-red/30 bg-red/8 px-3 py-2 text-xs whitespace-pre-wrap text-red">
                 {String(b.ev.data.message)} · {String(b.ev.data.codexServerRequest)}
               </div>
             ) : null
         }
       })}
+    </>
+  )
+})
+
+export const Transcript = memo(function Transcript({
+  blocks,
+  version,
+  live,
+  active,
+  hideToolSearch
+}: {
+  blocks: Block[]
+  version?: number
+  live: string
+  active: boolean
+  hideToolSearch?: boolean
+}) {
+  return (
+    <div className="space-y-3">
+      <TranscriptBlocks blocks={blocks} version={version} active={active} hideToolSearch={hideToolSearch} />
       {live && (
         <div className="py-1">
           <div className="prose-sm selectable caret text-[14px] whitespace-pre-wrap">{live}</div>
@@ -207,33 +359,7 @@ export function Transcript({ blocks, live, active }: { blocks: Block[]; live: st
       )}
     </div>
   )
-}
-
-function Logs({ events }: { events: RunEvent[] }) {
-  const color: Record<string, string> = { error: 'text-red', approval: 'text-purple', status: 'text-accent', tool_call: 'text-fg', tool_result: 'text-fg-2', text: 'text-fg', user: 'text-amber' }
-  return (
-    <div className="selectable overflow-x-auto rounded-md bg-bg py-2 font-mono text-[12.5px] leading-6">
-      {events.map((e) => {
-        const d = e.data
-        const line =
-          e.type === 'tool_call'
-            ? `${d.name} ${subject(d.input)}`
-            : e.type === 'tool_result'
-              ? String(d.output ?? '').split('\n').slice(0, 3).join(' ⏎ ').slice(0, 300)
-              : e.type === 'text' || e.type === 'user' || e.type === 'thinking'
-                ? String(d.text ?? '').replace(/\s+/g, ' ').slice(0, 300)
-                : JSON.stringify(d)
-        return (
-          <div key={e.seq} className="flex gap-4 px-4 hover:bg-bg-2">
-            <span className="w-16 shrink-0 text-fg-3">{clockTime(e.ts)}</span>
-            <span className={cx('w-24 shrink-0', color[e.type] ?? 'text-fg-2')}>{e.type}</span>
-            <span className="min-w-0 flex-1 truncate">{line}</span>
-          </div>
-        )
-      })}
-    </div>
-  )
-}
+})
 
 function Meta({ label, children }: { label: string; children: React.ReactNode }) {
   return (
@@ -248,8 +374,10 @@ export function RunDetail() {
   const { id } = useParams<{ id: string }>()
   const navigate = useNavigate()
   const act = useAction()
+  const toast = useToast()
   const [run, setRun] = useState<Run | null>(null)
-  const [events, setEvents] = useState<RunEvent[]>([])
+  const storeRef = useRef<RunEventStore>(createRunEventStore())
+  const [eventVersion, setEventVersion] = useState(0)
   const [live, setLive] = useState('')
   const [view, setView] = useState<'transcript' | 'logs'>('transcript')
   const [reply, setReply] = useState('')
@@ -260,24 +388,40 @@ export function RunDetail() {
   useEffect(() => {
     if (!id) return
     setRun(null)
-    setEvents([])
+    storeRef.current = createRunEventStore()
+    setEventVersion(0)
     setLive('')
     // Answers for a run we already navigated away from are dropped; events that streamed in while loading are kept.
     let current = true
     void call<Run>('runs_get', { id, events: false }).then((r) => current && setRun(r), () => undefined)
     void call<RunEvent[]>('runs_events', { id }).then((list) => {
       if (!current) return
-      const seen = new Set(list.map((e) => e.seq))
-      setEvents((xs) => [...list, ...xs.filter((x) => !seen.has(x.seq))].sort((a, b) => a.seq - b.seq))
+      if (storeRef.current.merge(list)) setEventVersion(storeRef.current.version)
     }, () => undefined)
     return () => { current = false }
   }, [id])
+
+  const currentId = useRef(id)
+  currentId.current = id
+  useBus(['window:sync'], (_channel, payload) => {
+    if (!id || !syncMatchesChannels(payload, ['run:event', 'run:update'])) return
+    const target = id
+    void call<Run>('runs_get', { id: target, events: false }).then((r) => {
+      if (currentId.current !== target) return
+      setRun(r)
+      if (!ACTIVE.has(r.status)) setLive('')
+    }, () => undefined)
+    void call<RunEvent[]>('runs_events', { id: target }).then((list) => {
+      if (currentId.current !== target) return
+      if (storeRef.current.merge(list)) setEventVersion(storeRef.current.version)
+    }, () => undefined)
+  })
 
   useBus(['run:event', 'run:delta', 'run:update'], (channel, payload) => {
     if (channel === 'run:event') {
       const ev = payload as RunEvent
       if (ev.runId !== id) return
-      setEvents((xs) => (xs.some((x) => x.seq === ev.seq) ? xs : [...xs, ev]))
+      if (storeRef.current.append(ev)) setEventVersion(storeRef.current.version)
       if (ev.type === 'text' || ev.type === 'tool_call') setLive('')
     } else if (channel === 'run:delta') {
       const d = payload as LiveDelta
@@ -295,7 +439,6 @@ export function RunDetail() {
   const cacheCold = prev?.finishedAt && run?.startedAt ? run.startedAt - prev.finishedAt > 5 * 60_000 : false
 
   const { data: children } = useOp<Run[]>('runs_list', { parentRunId: id, limit: 20 }, { refreshOn: ['run:update'] })
-  const blocks = useMemo(() => toBlocks(events), [events])
   const active = run ? ACTIVE.has(run.status) : false
 
   useEffect(() => {
@@ -308,7 +451,7 @@ export function RunDetail() {
 
   useEffect(() => {
     if (stick.current && active) bottom.current?.scrollIntoView({ block: 'end' })
-  }, [events.length, live, active])
+  }, [eventVersion, live, active])
 
   if (!run)
     return (
@@ -320,12 +463,13 @@ export function RunDetail() {
   const send = async () => {
     if (!reply.trim()) return
     setSending(true)
-    const next = await act(() => call<Run>('runs_start', { prompt: reply, provider: run.provider, model: run.model ?? undefined, cwd: run.cwd, conversationKey: run.conversationKey }))
+    // The same path as the chat window: commands (STOP, NEW…) are handled, and the chat's own model choice applies.
+    const sent = await act(() => call<{ run: Run | null; notice?: string }>('chat_send', { prompt: reply, cwd: run.cwd, conversationKey: run.conversationKey }))
     setSending(false)
-    if (next) {
-      setReply('')
-      navigate(`/runs/${next.id}`)
-    }
+    if (!sent) return
+    setReply('')
+    if (sent.notice) toast(sent.notice)
+    if (sent.run) navigate(`/runs/${sent.run.id}`)
   }
 
   const rerun = async () => {
@@ -415,16 +559,16 @@ export function RunDetail() {
                 { value: 'logs', label: 'Logs' }
               ]}
             />
-            <span className="text-xs text-fg-3">{events.length} events</span>
+            <span className="text-xs text-fg-3">{storeRef.current.events.length} events</span>
           </div>
-          <Card className="p-5">{view === 'transcript' ? <Transcript blocks={blocks} live={live} active={active} /> : <Logs events={events} />}</Card>
+          <Card className="p-5">{view === 'transcript' ? <Transcript blocks={storeRef.current.blocks} version={eventVersion} live={live} active={active} /> : <Logs events={storeRef.current.events} version={eventVersion} />}</Card>
           {canContinue && (
             <Card className="mt-4 p-3">
               <Textarea
                 rows={3}
                 value={reply}
                 onChange={(e) => setReply(e.target.value)}
-                onKeyDown={(e) => e.key === 'Enter' && (e.metaKey || !e.shiftKey) && (e.preventDefault(), void send())}
+                onKeyDown={(e) => e.key === 'Enter' && (e.metaKey || !e.shiftKey) && !e.nativeEvent.isComposing && (e.preventDefault(), void send())}
                 placeholder="Reply to continue this conversation…"
                 className="border-0 px-1 focus:border-0"
               />

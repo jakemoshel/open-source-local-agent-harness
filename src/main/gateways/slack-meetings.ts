@@ -20,7 +20,8 @@ const textObj = (v: unknown): string => str((v as Node | undefined)?.text)
 
 function inline(elements: unknown): string {
   if (!Array.isArray(elements)) return ''
-  return elements.map((e: Node) => {
+  // A null element in a malformed post is skipped rather than aborting the whole archive.
+  return elements.filter((e): e is Node => !!e && typeof e === 'object').map((e) => {
     if (e.type === 'link') return str(e.text) ? `[${str(e.text)}](${str(e.url)})` : str(e.url)
     if (e.type === 'emoji') return `:${str(e.name)}:`
     if (e.type === 'user') return `<@${str(e.user_id)}>`
@@ -35,7 +36,8 @@ function richText(el: Node, depth = 0): string {
     case 'rich_text_preformatted': return '```\n' + inline(el.elements) + '\n```'
     case 'rich_text_quote': return '> ' + inline(el.elements)
     case 'rich_text_list': {
-      const indent = '  '.repeat(Number(el.indent ?? 0))
+      // A negative indent makes repeat() throw; a huge one would allocate without limit.
+      const indent = '  '.repeat(Math.min(8, Math.max(0, Math.trunc(Number(el.indent)) || 0)))
       return (el.elements as Node[] ?? []).map((item, i) => `${indent}${el.style === 'ordered' ? `${i + 1}.` : '-'} ${richText(item, depth + 1)}`).join('\n')
     }
     default: return ''
@@ -112,4 +114,34 @@ export function unwrapSlackEvent(m: SlackNoteMessage): SlackNoteMessage | null {
   if (m.subtype === 'message_changed' && m.message) return { ...m.message, channel: m.channel }
   if (m.subtype && m.subtype !== 'bot_message' && m.subtype !== 'thread_broadcast') return null
   return m
+}
+
+/** Canonical public URL only, never a redirect, query string or arbitrary Slack-supplied host. */
+export function granolaShareUrl(text: string): string | null {
+  const id = granolaNoteId(text.split(REPLY_SEP, 1)[0])
+  return id ? `https://notes.granola.ai/d/${id}` : null
+}
+
+export const FULL_NOTES_MARKER = '## full notes from granola share page'
+export function hasFullGranolaNotes(summary: string): boolean {
+  const url = granolaShareUrl(summary)
+  if (!url) return false
+  const source = `source: ${url}\n\n`
+  // Legacy blocks have no immutable source, so keep them but re-fetch rather than
+  // attributing old notes to a root URL that Slack may have edited meanwhile.
+  return summary.split(`\n${FULL_NOTES_MARKER}\n`).slice(1).some(section =>
+    section.startsWith(source) && section.slice(source.length).trim().length >= 100)
+}
+
+/** Preserve the Slack preview/replies verbatim; full notes are not a transcript. */
+export function appendFullGranolaNotes(summary: string, url: string, raw: string): string {
+  if (granolaShareUrl(summary) !== url) throw new Error('Granola share URL no longer matches the archived meeting')
+  if (hasFullGranolaNotes(summary)) return summary
+  // Strip only a complete, paired BrowserOS envelope. Partial/mismatched wrappers
+  // must remain visible to validation rather than silently becoming complete notes.
+  const wrapped = /^\[UNTRUSTED_PAGE_CONTENT nonce=([^\s\]]+)[^\]\n]*\][^\n]*\n([\s\S]*)\n\[END_UNTRUSTED_PAGE_CONTENT nonce=\1\]\s*$/.exec(raw.trim())
+  const notes = (wrapped ? wrapped[2] : raw).trim()
+  if (/\[[^\]\n]*\btruncated\b[^\]\n]*\]|output (?:was |has been )?truncated|exceeds maximum.{0,30}tokens/i.test(raw)) throw new Error('Expected complete Granola notes, not truncated browser output')
+  if (notes.length < 100 || notes.length > 400_000 || !/^# .+\n/.test(notes) || /\[UNTRUSTED_PAGE_CONTENT|\[END_UNTRUSTED_PAGE_CONTENT/.test(notes)) throw new Error('Expected complete Granola notes with a heading, not an empty page, login screen or truncated wrapper')
+  return `${summary.trimEnd()}\n\n---\n\n${FULL_NOTES_MARKER}\nsource: ${url}\n\n${notes}\n`
 }

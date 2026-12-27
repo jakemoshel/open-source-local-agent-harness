@@ -1,3 +1,5 @@
+process.env.JARVIS_OWNER_PHONE ??= '+15551234567'
+process.env.JARVIS_OWNER_SLACK ??= 'U0123ABCD'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtempSync, mkdirSync, rmSync, readFileSync, writeFileSync } from 'node:fs'
@@ -14,7 +16,7 @@ async function fixture(t, { realGit = false } = {}) {
   globalThis.__BUILD_COMMIT__ = old; globalThis.__SOURCE_DIR__ = root
   const resources = process.resourcesPath; process.resourcesPath = resolve('resources'); t.after(() => { process.resourcesPath = resources })
   let active = ['caller'], pending = 0, quit = 0, notesBusy = false, loginBusy = false, visible = false, resumes = 0
-  const detached = [], pauses = [], delivered = [], notifications = []
+  const detached = [], pauses = [], delivered = [], notifications = [], continuations = []
   const mock = {
     electron: { app: { isPackaged: true, getName: () => 'Jarvis', quit: () => { quit++ } }, BrowserWindow: { getAllWindows: () => [{ isDestroyed: () => false, isVisible: () => visible }] }, Notification: class { constructor(opts) { notifications.push(opts) } show() {} } },
     'node:child_process': { execFile: (cmd, args, opts, cb) => realGit
@@ -22,12 +24,12 @@ async function fixture(t, { realGit = false } = {}) {
       : cb(null, { stdout: args[0] === 'rev-parse' ? next : args[0] === 'log' ? next + '\tFix packaging' : '', stderr: '' }) },
     './paths': { paths: { data: root, backups: root }, expandHome: p => p, loginEnv: () => ({ SECRET: 'must-not-persist', HOME: root }), resolveLoginPath: () => '/usr/bin', which: () => '/node' },
     './config': { cfg: () => ({ update: { sourceDir: root, branch: 'main', auto: true } }) },
-    './db': { audit() {}, getRun: () => ({ trigger: 'imessage', conversationKey: 'imessage:chat' }), kvGet() {}, kvSet() {} },
+    './db': { audit() {}, getRun: () => ({ id: 'caller', trigger: 'imessage', conversationKey: 'imessage:chat' }), kvGet() {}, kvSet() {} },
     './runs': { activeRunIds: () => active, pauseRunAdmissions: (_reason, force) => { pauses.push(force); return !active.length }, resumeRunAdmissions() { resumes++ } },
     './maintenance': { pendingCompletions: () => pending },
-    './notes': { notesBusyForUpdate: () => notesBusy },
+    './phone': { notesBusyForUpdate: () => notesBusy },
     './provider-login': { loginsBusyForUpdate: () => loginBusy },
-    './recovery': { replyTarget: () => ({ gateway: 'imessage', target: 'chat' }) },
+    './recovery': { replyTarget: () => ({ gateway: 'imessage', target: 'chat' }), continueAfterUpdate: run => continuations.push(run.id) },
     './gateways': { deliver: async (...args) => delivered.push(args) },
     './control': { controlListening: () => true },
     './bus': { bus: new EventEmitter() },
@@ -37,7 +39,7 @@ async function fixture(t, { realGit = false } = {}) {
   const updater = await loadModule('src/main/updater.ts', mock)
   const job = () => read(join(root, 'updater/jobs', read(join(root, 'updater/current.json')).id, 'job.json'))
   const phase = (name, workerPid = process.pid) => { const j = job(); atomic(join(j.directory, 'state.json'), { jobId: j.id, commit: j.commit, phase: name, message: name, workerPid, updatedAt: Date.now() }) }
-  return { root, updater, mock, job, phase, detached, pauses, delivered, notifications, quit: () => quit, resumes: () => resumes, active: v => active = v, pending: v => pending = v, notesBusy: v => notesBusy = v, loginBusy: v => loginBusy = v, visible: v => visible = v }
+  return { root, updater, mock, job, phase, detached, pauses, delivered, notifications, continuations, quit: () => quit, resumes: () => resumes, active: v => active = v, pending: v => pending = v, notesBusy: v => notesBusy = v, loginBusy: v => loginBusy = v, visible: v => visible = v }
 }
 
 for (const unknown of [false, true]) test(`UPDATE pins the fresh remote tip with restricted fetch config and ${unknown ? 'unknown' : 'three-commits-behind'} installed build`, async t => {
@@ -89,7 +91,17 @@ test('new process reads the same job and reports completion once to the originat
   await restarted.pollUpdateJob(); await restarted.pollUpdateJob()
   assert.equal(restarted.getUpdateStatus().phase, 'succeeded')
   assert.equal(f.notifications.length, 1); assert.equal(f.delivered.length, 1)
+  assert.deepEqual(f.continuations, ['caller'])
+  await restarted.pollUpdateJob()
+  assert.deepEqual(f.continuations, ['caller'])
   assert.deepEqual(f.delivered[0].slice(0, 2), ['imessage', 'chat'])
+})
+
+test('failed updates do not continue the caller task', async t => {
+  const f = await fixture(t)
+  await f.updater.applyUpdate({ actor: 'agent', callerRunId: 'caller' }); f.phase('failed')
+  await f.updater.pollUpdateJob()
+  assert.deepEqual(f.continuations, [])
 })
 
 for (const visible of [false, true]) test(`automatic update waits for login and preserves ${visible ? 'visible' : 'hidden'} window at handoff`, async t => {
@@ -116,6 +128,24 @@ test('new build supplies both transaction health and the legacy installer health
   t.mock.timers.tick(20000)
   assert.equal(read(join(f.job().directory, 'health.json')).healthy, true)
   assert.equal(readFileSync(join(f.job().directory, '../../healthy'), 'utf8'), next)
+})
+test('the winning update process restores the window requested at handoff', async t => {
+  const f = await fixture(t)
+  await f.updater.applyUpdate({ actor: 'system' })
+  f.phase('verifying')
+  const job = f.job(), file = join(job.directory, 'handoff.json')
+  atomic(file, { jobId: job.id, commit: next, reopen: true })
+  assert.equal(f.updater.reopenAfterUpdate?.() ?? false, false, 'the old build must not restore the window')
+  globalThis.__BUILD_COMMIT__ = next
+  const restarted = await loadModule('src/main/updater.ts', f.mock)
+  assert.equal(restarted.reopenAfterUpdate?.() ?? false, true, 'an update requesting a window must not stay hidden')
+  atomic(file, { jobId: 'stale', commit: next, reopen: true })
+  assert.equal(restarted.reopenAfterUpdate(), false)
+  atomic(file, { jobId: job.id, commit: next, reopen: false })
+  assert.equal(restarted.reopenAfterUpdate(), false)
+  atomic(file, { jobId: job.id, commit: next, reopen: true })
+  f.phase('succeeded')
+  assert.equal(restarted.reopenAfterUpdate(), false, 'later launches should not restore a completed update window')
 })
 test('Jarvis never quits for a dead worker, and resumes work if the worker fails after handoff', async t => {
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'] })

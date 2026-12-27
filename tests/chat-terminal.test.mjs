@@ -64,14 +64,14 @@ test('long output keeps the newest part and empty output says how to check again
   assert.match(await quiet.say('a', '$ sleep 60'), /READ checks again/)
 })
 
-test('chat gateway: terminal commands skip the model and are owner-only', async () => {
-  const load = async (owner) => {
+test('chat gateway: terminal commands skip the model', async () => {
+  const load = async () => {
     const prompts = [], replies = [], runs = []
     const { handleInbound } = await loadModule('src/main/gateways/commands.ts', {
+    '../accountability': { handleAccountabilityCommand: () => null },
       '../config': { cfg: () => ({ gateways: { idleResetMinutes: 0 } }) },
-      '../db': { deleteConversation() {}, getConversation() {}, listRuns: () => [], kvGet: () => null, kvSet() {} },
+      '../db': { recordReplyLatency() {}, deleteConversation() {}, getConversation() {}, listRuns: () => [], kvGet: () => null, kvSet() {} },
       '../runs': { cancelRun() {}, sendMessage: async (a) => { prompts.push(a.prompt); return { run: { id: 'r' } } }, waitForRun: async () => ({ status: 'succeeded', result: 'answer' }) },
-      '../profile-context': { isOwner: () => owner },
       '../updater': { applyUpdate() {} },
       './approvals': { rememberChat() {}, answerApproval() {} },
       '../chat-terminal': { parseTerminalCommand: (_, t) => (t.startsWith('$ ') ? { kind: 'run', input: t.slice(2) } : null), runTerminalCommand: async (_, c) => { runs.push(c.input); return 'ran' } },
@@ -80,16 +80,12 @@ test('chat gateway: terminal commands skip the model and are owner-only', async 
     const send = (text) => handleInbound({ key: 'imessage:chat', text, trigger: 'imessage', triggerRef: 'ref', reply: async (t) => { replies.push(t) } })
     return { prompts, replies, runs, send }
   }
-  const owner = await load(true)
+  const owner = await load()
   await owner.send('$ uptime')
   await owner.send('how are you')
   assert.deepEqual(owner.runs, ['uptime'])
   assert.deepEqual(owner.prompts, ['how are you'])
   assert.deepEqual(owner.replies, ['ran', 'answer'])
-  const member = await load(false)
-  await member.send('$ uptime')
-  assert.deepEqual(member.runs, [])
-  assert.deepEqual(member.replies, ['Only the owner can use the terminal.'])
 })
 
 test('overlapping terminal startup shares one shell and preserves mode', async () => {
@@ -109,9 +105,9 @@ test('overlapping terminal startup shares one shell and preserves mode', async (
 test('terminal mode outranks UPDATE, while sign-in credentials never enter the shell', async () => {
   const inputs = [], codes = [], updates = []
   const { interpretChat } = await loadModule('src/main/gateways/commands.ts', {
+    '../accountability': { handleAccountabilityCommand: () => null },
     '../runs': { cancelRun() {}, sendMessage() {}, waitForRun() {} },
     './approvals': { rememberChat() {}, answerApproval() {} },
-    '../profile-context': { isOwner: () => true },
     '../updater': { applyUpdate: async () => { updates.push(true); return { state: 'idle' } } },
     '../chat-terminal': { parseTerminalCommand: (_, input) => ({ kind: 'run', input }), runTerminalCommand: async (_, cmd) => { inputs.push(cmd.input); return 'shell reply' } },
     '../provider-login': { normalizeLoginCode: text => text.includes('#') ? text : null, waitingForClaudeCode: () => true, loginListening: () => false, submitLoginCode: async code => { codes.push(code); return {} }, loginResultText: () => 'signed in', cancelLogin() {}, loginInstructions() {}, startLogin() {} }
@@ -122,4 +118,29 @@ test('terminal mode outranks UPDATE, while sign-in credentials never enter the s
   assert.deepEqual(inputs, ['UPDATE'])
   assert.deepEqual(codes, ['abcdefgh#12345678'])
   assert.deepEqual(updates, [])
+})
+
+test('a chat shell that died between messages is reopened and the command is sent once', async () => {
+  const sent = [], closed = []
+  let opened = 0
+  const api = await loadModule('src/main/chat-terminal.ts', {
+    './db': { audit() {} },
+    './terminal': {
+      openTerminal: async () => ({ id: `t${++opened}`, cursor: 0, output: '' }),
+      sendToTerminal: async (id, opts) => {
+        if (id === 't1' && sent.length === 1) throw new Error('Terminal "chat" has exited (code 0); open a new one.')
+        sent.push({ id, ...opts })
+        return { output: `${opts.input}\nok\n% `, cursor: 5, running: true, matched: false }
+      },
+      readTerminal: async () => ({ output: '', cursor: 0, running: true }),
+      closeTerminal: (id) => { closed.push(id) }
+    }
+  })
+  const say = (text) => api.runTerminalCommand('a', api.parseTerminalCommand('a', text))
+  await say('TERMINAL')
+  await say('pwd')
+  assert.match(await say('ls'), /ok/)
+  assert.deepEqual(sent.map((s) => [s.id, s.input]), [['t1', 'pwd'], ['t2', 'ls']], 'the dead shell was replaced and ls ran once')
+  assert.deepEqual(closed, ['t1'])
+  assert.ok(api.inTerminalMode('a'), 'terminal mode survives the reopen')
 })

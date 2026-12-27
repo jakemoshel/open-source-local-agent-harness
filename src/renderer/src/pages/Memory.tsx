@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
-import { Link, useNavigate } from 'react-router-dom'
-import { Download, FolderOpen, Plus, Search, Trash2 } from 'lucide-react'
+import { Link } from 'react-router-dom'
+import { FolderOpen, Plus, Search, Trash2 } from 'lucide-react'
 import type { HarnessConfig } from '@shared/types'
 import { call, ea, useOp } from '@/lib/api'
 import { ago, shortPath } from '@/lib/format'
@@ -9,59 +9,6 @@ import { useAction } from '@/components/toast'
 
 type MemoryData = { soulPath: string; soul: string; files: { name: string; path: string; content: string; limit: number | null }[] }
 type Hit = { runId: string; title: string; role: string; ts: number; snippet: string }
-type Meeting = { source: 'granola'; id: string; title: string; date: string; day: string; attendees: string[]; transcriptStatus: 'available' | 'unavailable'; path: string }
-type MeetingDetail = Meeting & { summary: string; transcript: string }
-
-function MeetingsArchive() {
-  const { data: status, reload: reloadStatus } = useOp<{ path: string; count: number; syncEnabled: boolean }>('meetings_status', {}, { refreshOn: ['audit:new'] })
-  const { data: meetings, reload: reloadMeetings } = useOp<Meeting[]>('meetings_list', { limit: 200 }, { refreshOn: ['audit:new'] })
-  useEffect(() => {
-    const refresh = () => { if (!document.hidden) { void reloadMeetings(); void reloadStatus() } }
-    const timer = window.setInterval(refresh, 10_000)
-    window.addEventListener('focus', refresh)
-    return () => { window.clearInterval(timer); window.removeEventListener('focus', refresh) }
-  }, [reloadMeetings, reloadStatus])
-  const [query, setQuery] = useState('')
-  const [selected, setSelected] = useState<MeetingDetail | null>(null)
-  const act = useAction()
-  const navigate = useNavigate()
-  const shown = meetings?.filter((m) => `${m.title} ${m.day} ${m.attendees.join(' ')}`.toLowerCase().includes(query.toLowerCase())) ?? []
-  const sync = async () => {
-    const started = await act(() => call<{ runId: string }>('meetings_sync_now'))
-    if (started) navigate(`/runs/${started.runId}`)
-  }
-  return (
-    <Card>
-      <CardHeader
-        title="Meetings"
-        description={status ? `${status.count} archived · ${shortPath(status.path)}${status.syncEnabled ? ' · syncs nightly' : ''}` : 'Separate meeting archive inside memory'}
-        actions={<div className="flex gap-2">
-          <Button size="sm" onClick={sync}><Download className="size-3.5" /> Sync Granola</Button>
-          {status && <Button size="sm" variant="ghost" onClick={() => ea.open(status.path)}><FolderOpen className="size-3.5" /> Open folder</Button>}
-        </div>}
-      />
-      <div className="border-t border-line p-4">
-        <Input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Filter meetings by title, date or attendee…" />
-      </div>
-      <div className="max-h-80 divide-y divide-line overflow-y-auto border-t border-line">
-        {shown.length ? shown.map((m) => (
-          <button key={m.id} className="flex w-full items-center gap-3 px-4 py-2.5 text-left hover:bg-bg-2" onClick={() => act(async () => setSelected(await call<MeetingDetail>('meetings_read', { id: m.id })))}>
-            <span className="w-24 shrink-0 font-mono text-xs text-fg-3">{m.day}</span>
-            <span className="min-w-0 flex-1 truncate text-[13px] font-medium">{m.title}</span>
-            <Badge tone={m.transcriptStatus === 'available' ? 'green' : undefined}>{m.transcriptStatus === 'available' ? 'transcript' : 'notes only'}</Badge>
-          </button>
-        )) : <div className="px-4 py-5 text-[13px] text-fg-3">{meetings?.length ? 'No matching meetings.' : 'Sync Granola to add meetings here.'}</div>}
-      </div>
-      <Modal open={!!selected} onClose={() => setSelected(null)} title={selected?.title ?? ''} wide>
-        {selected && <div className="space-y-4">
-          <div className="text-xs text-fg-3">{selected.date} · {selected.attendees.join(', ') || 'No attendees listed'}</div>
-          <div><div className="mb-1 text-sm font-medium">Summary</div><pre className="selectable max-h-[35vh] overflow-auto whitespace-pre-wrap rounded-md bg-bg-2 p-3 text-xs">{selected.summary}</pre></div>
-          <div><div className="mb-1 text-sm font-medium">Transcript</div><pre className="selectable max-h-[35vh] overflow-auto whitespace-pre-wrap rounded-md bg-bg-2 p-3 text-xs">{selected.transcript}</pre></div>
-        </div>}
-      </Modal>
-    </Card>
-  )
-}
 
 function Editor({ title, description, value, limit, onSave, rows = 10 }: { title: string; description?: string; value: string; limit?: number | null; onSave: (v: string) => Promise<unknown>; rows?: number }) {
   const [v, setV] = useState(value)
@@ -123,7 +70,7 @@ function Roots({ config }: { config: HarnessConfig }) {
           </div>
         ))}
         <div className="flex gap-2 px-4 py-2.5">
-          <Input mono value={draft} onChange={(e) => setDraft(e.target.value)} placeholder="~/Documents/Context" />
+          <Input mono value={draft} onChange={(e) => setDraft(e.target.value)} placeholder="~/Desktop/Hermes/Context" />
           <Button
             icon={<Plus className="size-3.5" />}
             disabled={!draft}
@@ -206,7 +153,7 @@ function ContextLookup() {
       <div className="p-4">
         <div className="relative">
           <Search className="absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-fg-3" />
-          <Input value={q} onChange={(e) => setQ(e.target.value)} placeholder="people, projects, preferences…" className="pl-8" />
+          <Input value={q} onChange={(e) => setQ(e.target.value)} placeholder="projects, people, dining…" className="pl-8" />
         </div>
       </div>
       {hits && (
@@ -297,7 +244,7 @@ export function Memory() {
   return (
     <>
       <PageHeader title="Memory" description="What Jarvis knows, and where it looks." />
-      <div className="mb-6"><MeetingsArchive /></div>
+      <div className="mb-6"><Link to="/meetings" className="text-sm underline">Browse and search meetings</Link></div>
       <div className="grid grid-cols-2 gap-6">
         <div className="space-y-6">
           {data && (

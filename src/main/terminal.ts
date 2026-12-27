@@ -1,9 +1,10 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { existsSync } from 'node:fs'
+import { runInNewContext } from 'node:vm'
 import { defaultCwd } from './config'
 import { agentEnv } from './env'
-import { expandHome } from './paths'
+import { expandHome, loadLoginEnv } from './paths'
 
 /**
  * Persistent terminals for the owner and their agents: real PTY shells that outlive a single run, so an agent can
@@ -48,6 +49,8 @@ const ROWS = 48
 const MAX_BUFFER = 512 * 1024
 const MAX_OPEN = 12
 const MAX_EXITED = 20
+const UNTIL_REGEX_TIMEOUT_MS = 25
+const MAX_UNTIL_REGEX_CHARS = 512
 
 interface Session {
   id: string
@@ -138,6 +141,7 @@ export function listTerminals(): TerminalInfo[] {
 }
 
 export async function openTerminal(opts: { name?: string; cwd?: string; command?: string; waitMs?: number } = {}): Promise<TerminalInfo & { output: string }> {
+  await loadLoginEnv()
   const running = [...sessions.values()].filter((s) => s.exitedAt === null)
   if (running.length >= MAX_OPEN) throw new Error(`${MAX_OPEN} terminals are already open; close one first (terminal_close).`)
   let name = opts.name?.trim().slice(0, 40) || ''
@@ -190,7 +194,14 @@ async function readAfter(s: Session, from: number, waitMs: number, until?: RegEx
     // Cleaning up to 512 KB of output is the costly part: only redo it for a pattern, and only when output grew.
     if (until && s.end !== checkedEnd) {
       checkedEnd = s.end
-      if (until.test(cleanOutput(slice(s, from).text))) { matched = true; break }
+      try {
+        if (runInNewContext('RegExp.prototype.test.call(pattern, input)', { pattern: until, input: cleanOutput(slice(s, from).text) }, { timeout: UNTIL_REGEX_TIMEOUT_MS })) { matched = true; break }
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === 'ERR_SCRIPT_EXECUTION_TIMEOUT') {
+          throw new Error('The `until` pattern exceeded its 25 ms limit. If this call sent a command, it may have run; inspect with terminal_read before retrying.')
+        }
+        throw err
+      }
     }
     const quiet = Date.now() - s.lastOutputAt >= idleMs && s.end > from
     if (Date.now() >= deadline || s.exitedAt !== null || (!until && quiet)) break
@@ -220,6 +231,7 @@ export async function sendToTerminal(id: string, opts: { input?: string; keys?: 
   const from = s.end
   let until: RegExp | undefined
   try {
+    if ((opts.until?.length ?? 0) > MAX_UNTIL_REGEX_CHARS) throw new Error(`Pattern exceeds ${MAX_UNTIL_REGEX_CHARS} characters`)
     until = opts.until ? new RegExp(opts.until, 'm') : undefined
   } catch (err) {
     throw new Error(`Invalid until pattern: ${(err as Error).message}`)

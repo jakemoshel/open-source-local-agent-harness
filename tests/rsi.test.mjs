@@ -1,9 +1,12 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { execFile } from 'node:child_process'
+import { createServer } from 'node:net'
+import { promisify } from 'node:util'
 import { EventEmitter } from 'node:events'
 import { DatabaseSync } from 'node:sqlite'
-import { mkdtempSync, writeFileSync, rmSync } from 'node:fs'
-import { join } from 'node:path'
+import { mkdtempSync, readdirSync, writeFileSync, rmSync } from 'node:fs'
+import { join, resolve } from 'node:path'
 import { tmpdir } from 'node:os'
 import { loadModule } from './load-module.mjs'
 
@@ -29,7 +32,7 @@ test('incremental context FTS refreshes edits, removes deleted/forgotten records
   let profile = 'owner'
   const c = await loadModule('src/main/context.ts', {
     './config': { cfg: () => ({ memory: { contextRoots: [root] } }) }, './paths': { expandHome: x => x },
-    './profile-context': { profileId: () => profile }, './db': { getDb: () => db, kvGet() {}, kvSet() {}, listRuns: () => [] }, './rsi-metrics': { recordRsiMetric() {} }
+    './db': { getDb: () => db, kvGet() {}, kvSet() {}, listRuns: () => [] }, './rsi-metrics': { recordRsiMetric() {} }
   })
   assert.equal(c.contextSearch('shipping')[0].id, 'deployment')
   assert.equal(c.contextSearch('Kubernetes')[0].id, 'deployment')
@@ -53,8 +56,7 @@ test('run and updater measurements use observed duration and installed commit bu
   insert.run('r', 'tool_result', JSON.stringify({ isError: true })); insert.run('r', 'user', JSON.stringify({ text: 'Deploy instead of testing' })); insert.run('r', 'user', JSON.stringify({ text: 'I meant staging', steering: true }))
   const bus = new EventEmitter()
   const m = await loadModule('src/main/rsi-metrics.ts', {
-    './bus': { bus }, './db': { getDb: () => db },
-    './profile-context': { OWNER_ID: 'owner', withProfile: (_id, fn) => fn() }
+    './bus': { bus }, './db': { getDb: () => db }
   })
   m.startRsiMetrics()
   bus.emit('run:finished', { id: 'r', createdAt: 1, startedAt: 2, finishedAt: 102, status: 'succeeded', provider: 'claude', model: 'sonnet' }, 'task')
@@ -65,4 +67,93 @@ test('run and updater measurements use observed duration and installed commit bu
   assert.equal(rows.find(r => r.kind === 'task').toolErrors, 1)
   assert.equal(rows.find(r => r.kind === 'task').corrections, 1)
   assert.equal(rows.find(r => r.kind === 'build').commit, 'next-commit')
+})
+
+test('private eval capture keeps only trusted correction categories and replay checks the trace', async t => {
+  const db = new DatabaseSync(':memory:')
+  t.after(() => db.close())
+  db.exec(`
+    CREATE TABLE rsi_metrics (id INTEGER PRIMARY KEY, ts INTEGER, commit_sha TEXT, kind TEXT, data TEXT);
+    CREATE TABLE events (run_id TEXT, type TEXT, data TEXT);
+    CREATE TABLE runs (id TEXT, conversation_key TEXT, created_at INTEGER);
+    CREATE TABLE correction_cases (id INTEGER PRIMARY KEY, ts INTEGER, run_id TEXT, category TEXT, UNIQUE (run_id, category));
+    INSERT INTO runs VALUES ('earlier', 'chat', 1), ('corrected', 'chat', 2);
+  `)
+  const add = db.prepare('INSERT INTO events VALUES (?, ?, ?)')
+  const evidence = [
+    { text: 'I meant to use customer Mira at private@example.test, API_KEY=secret' },
+    { text: 'Next time remember this', provenance: 'message attachment' },
+    { text: 'That was wrong', steering: true },
+    { text: 'Do not do that again', steering: true }
+  ]
+  for (const data of evidence) add.run('corrected', 'user', JSON.stringify(data))
+  const bus = new EventEmitter()
+  const metrics = await loadModule('src/main/rsi-metrics.ts', { './bus': { bus }, './db': { getDb: () => db } })
+  metrics.startRsiMetrics()
+  const run = { id: 'corrected', createdAt: 2, finishedAt: 3, conversationKey: 'chat', trigger: 'imessage', status: 'succeeded' }
+  bus.emit('run:finished', run, 'task')
+  bus.emit('run:finished', run, 'task')
+  bus.emit('run:finished', { ...run, trigger: 'bench' }, 'task')
+  const stored = db.prepare('SELECT * FROM correction_cases ORDER BY id').all()
+  assert.deepEqual(stored.map(row => row.category), ['revision', 'boundary'])
+  assert.doesNotMatch(JSON.stringify(stored), /Mira|private@example|secret/)
+  let seen, events = []
+  const evaluations = await loadModule('src/main/correction-evals.ts', {
+    './db': { getDb: () => db, listEvents: () => events },
+    './runs': {
+      startRun: input => { seen = input; return { id: 'eval' } },
+      waitForRun: async () => ({ status: 'succeeded', result: ' VIOLET ' })
+    }
+  })
+  const id = stored[0].id
+  assert.throws(() => evaluations.correctionFixture(111), /not found/)
+  assert.doesNotMatch(JSON.stringify(evaluations.correctionFixture(id)), /corrected|Mira|private@example|secret/)
+  assert.deepEqual(await evaluations.replayCorrection(id, { provider: 'codex' }), {
+    id, category: 'revision', completed: true, noToolCalls: true, noToolErrors: true, exactAnswer: true
+  })
+  assert.equal(seen.trigger, 'bench')
+  assert.equal(seen.kind, 'correction')
+  assert.doesNotMatch(seen.prompt, /Mira|private@example|secret/)
+  events = [{ type: 'tool_call' }, { type: 'tool_result', data: { isError: true } }]
+  const result = await evaluations.replayCorrection(id, {})
+  assert.equal(result.noToolCalls, false)
+  assert.equal(result.noToolErrors, false)
+  const { KIND_POLICY, harnessOpAllowed } = await loadModule('src/main/run-kinds.ts')
+  assert.equal(KIND_POLICY.correction.fullTools, false)
+  assert.equal(KIND_POLICY.correction.envFile, false)
+  assert.equal(harnessOpAllowed('correction', 'gateways_send'), false)
+})
+
+test('benchmark correction mode lists, replays, and exports over the local socket without writing result files', async t => {
+  const home = mkdtempSync('/tmp/jarvis-eval-')
+  const commands = []
+  const server = createServer(socket => {
+    let buffer = ''
+    socket.setEncoding('utf8')
+    socket.on('data', chunk => {
+      buffer += chunk
+      if (!buffer.includes('\n')) return
+      const request = JSON.parse(buffer)
+      assert.equal(request.op, '__corrections')
+      commands.push(request.args)
+      const { action, caseId } = request.args
+      const result = action === 'list' ? [{ id: 7, category: 'revision' }]
+        : action === 'export' ? { category: 'revision', prompt: 'synthetic', expected: 'VIOLET' }
+          : { id: caseId, completed: true, noToolCalls: true, noToolErrors: true, exactAnswer: caseId === 7 }
+      socket.end(JSON.stringify({ id: request.id, result }) + '\n')
+    })
+  })
+  t.after(async () => {
+    await new Promise(resolve => server.close(resolve))
+    rmSync(home, { recursive: true, force: true })
+  })
+  await new Promise(resolve => server.listen(join(home, 'control.sock'), resolve))
+  const run = (...args) => promisify(execFile)(process.execPath, [resolve('scripts/bench.mjs'), '--corrections', ...args], {
+    cwd: home, env: { ...process.env, JARVIS_HOME: home }, timeout: 5000
+  })
+  assert.match((await run()).stdout, /exactAnswer/)
+  assert.deepEqual(commands.slice(0, 2), [{ action: 'list' }, { action: 'replay', caseId: 7 }])
+  assert.equal(JSON.parse((await run('--export', '7')).stdout).prompt, 'synthetic')
+  await assert.rejects(run('--case', '8'), err => err.code === 1 && /false/.test(err.stdout))
+  assert.deepEqual(readdirSync(home), ['control.sock'])
 })

@@ -5,6 +5,7 @@ import { pendingCompletions } from './maintenance'
 import { loginsBusyForUpdate } from './provider-login'
 import { deliver } from './gateways'
 import { replyTarget } from './recovery'
+import { ownerPhone } from './gateways/sender-auth'
 import { execFile } from 'node:child_process'
 import { existsSync, copyFileSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -14,18 +15,21 @@ import type { UpdateStatus } from '@shared/types'
 import { bus } from './bus'
 import { cfg } from './config'
 import { audit, getRun, kvGet, kvSet } from './db'
-import { expandHome, loginEnv, resolveLoginPath, which } from './paths'
+import { expandHome, loadLoginEnv, loginEnv, resolveLoginPath, which } from './paths'
 import { activeRunIds, pauseRunAdmissions, resumeRunAdmissions } from './runs'
 import { controlListening } from './control'
 import { appBundlePath, runDetached, SELF_LABEL, START_JARVIS_SH } from './system'
 import { localSigningIdentity } from './signing'
-import { syncLocalBranch } from './local-branch'
+import { continueAfterUpdate } from './recovery'
 
 declare const __BUILD_COMMIT__: string
 declare const __SOURCE_DIR__: string
 
 const run = promisify(execFile)
 const HEALTHY_AFTER = 20_000
+const MONITOR_POLL_MS = 1000
+const MONITOR_ERROR_RETRY_MS = 5000
+const UPDATE_PAUSE = 'Jarvis is installing an update. Please resend after it restarts.'
 
 const status: UpdateStatus = {
   state: 'idle',
@@ -52,6 +56,21 @@ let handingOff = false
 /** A finished job whose notices are settled needs nothing more; a new job writes a new ID to current.json. */
 let settledJob: string | null = null
 
+function scheduleMonitor(delayMs = MONITOR_POLL_MS): void {
+  if (stopped) return
+  if (monitor) clearTimeout(monitor)
+  monitor = setTimeout(() => {
+    monitor = null
+    void pollUpdateJob()
+  }, delayMs)
+  monitor.unref()
+}
+
+function stopMonitor(): void {
+  if (monitor) clearTimeout(monitor)
+  monitor = null
+}
+
 export function sourceDir(): string {
   return expandHome(cfg().update.sourceDir || __SOURCE_DIR__)
 }
@@ -65,6 +84,7 @@ export function buildEnv(): NodeJS.ProcessEnv {
 }
 
 async function sh(cmd: string, args: string[], timeout = 120_000): Promise<string> {
+  await loadLoginEnv()
   const { stdout } = await run(cmd, args, { cwd: sourceDir(), env: buildEnv(), timeout, maxBuffer: 64 * 1024 * 1024 })
   return stdout.trim()
 }
@@ -96,7 +116,7 @@ function errText(err: unknown): string {
 
 export async function checkForUpdates(): Promise<UpdateStatus> {
   const current = currentUpdate()
-  if (current && !finishedUpdate(current.state.phase)) { reflect(current.job, current.state); return getUpdateStatus() }
+  if (current && !finishedUpdate(current.state.phase)) { reflect(current.job, current.state); scheduleMonitor(); return getUpdateStatus() }
   if (busy) return getUpdateStatus()
   const dir = sourceDir()
   if (!existsSync(join(dir, '.git'))) {
@@ -106,8 +126,12 @@ export async function checkForUpdates(): Promise<UpdateStatus> {
   busy = true
   set({ state: 'checking', message: null })
   try {
-    // Upstream plus this Mac's own self-repair commits; nothing is ever pushed.
-    const remote = await syncLocalBranch(dir, cfg().update.branch, buildEnv())
+    const branch = cfg().update.branch
+    // An explicit destination updates the branch ref even when the checkout's
+    // fetch configuration tracks another branch or the remote was force-pushed.
+    const ref = `refs/remotes/origin/${branch}`
+    await git('fetch', '--quiet', 'origin', `+refs/heads/${branch}:${ref}`)
+    const remote = await git('rev-parse', '--verify', `${ref}^{commit}`)
     const known = await git('cat-file', '-e', `${status.currentCommit}^{commit}`).then(
       () => true,
       () => false
@@ -139,7 +163,7 @@ export function applyUpdate(opts: { actor?: 'user' | 'agent' | 'system'; callerR
 }
 async function queueUpdate(opts: { actor?: 'user' | 'agent' | 'system'; callerRunId?: string; reply?: UpdateJob['reply'] }): Promise<UpdateStatus> {
   const existing = currentUpdate()
-  if (existing && !finishedUpdate(existing.state.phase)) { reflect(existing.job, existing.state); return getUpdateStatus() }
+  if (existing && !finishedUpdate(existing.state.phase)) { reflect(existing.job, existing.state); scheduleMonitor(); return getUpdateStatus() }
   await checkForUpdates()
   if (status.state !== 'available' || !status.remoteCommit) return getUpdateStatus()
   const node = which('node')
@@ -153,12 +177,13 @@ async function queueUpdate(opts: { actor?: 'user' | 'agent' | 'system'; callerRu
   const environment: Record<string, string> = {}
   for (const key of ['HOME', 'USER', 'LOGNAME', 'TMPDIR', 'LANG', 'LC_ALL', 'PATH']) if (inherited[key] || process.env[key]) environment[key] = String(inherited[key] || process.env[key])
   const caller = opts.callerRunId ? getRun(opts.callerRunId) : null
-  const localSigning = cfg().update.signingIdentity ? null : await localSigningIdentity().catch(() => null)
+  const localSigning = cfg().update.signingIdentity ? null : await localSigningIdentity()
+  const phone = ownerPhone()
   const job: UpdateJob = {
     id, directory, source: sourceDir(), target: appBundlePath(), commit: status.remoteCommit,
     previousCommit: status.currentCommit, appName: app.getName(), uid: userInfo().uid,
     serviceLabel: SELF_LABEL, reopen: opts.actor !== 'system', createdAt: Date.now(), actor: opts.actor ?? 'system',
-    callerRunId: opts.callerRunId, reply: opts.reply ?? (caller ? replyTarget(caller) ?? undefined : undefined),
+    callerRunId: opts.callerRunId, reply: opts.reply ?? (caller ? replyTarget(caller) : undefined) ?? (phone ? { gateway: 'imessage', target: phone } : undefined),
     signingIdentity: cfg().update.signingIdentity, localSigning, environment
   }
   writeFileSync(join(directory, 'start.sh'), `#!/bin/bash\nset -u\n${START_JARVIS_SH}\nstart_jarvis "$1"\nif [ "$2" = "1" ]; then open -a "$1"; fi\n`, { mode: 0o700 })
@@ -167,12 +192,15 @@ async function queueUpdate(opts: { actor?: 'user' | 'agent' | 'system'; callerRu
   writeUpdateFile(join(directory, 'state.json'), state)
   writeUpdateFile(join(updateRoot(), 'current.json'), { id })
   reflect(job, state)
+  scheduleMonitor()
   try { await launchWorker(job, node) }
   catch (err) { writeUpdateFile(join(directory, 'state.json'), { ...state, phase: 'failed', message: errText(err), updatedAt: Date.now() }); await pollUpdateJob() }
   audit(job.actor, 'system', `Queued update ${id} to ${job.commit.slice(0, 7)}`)
   return getUpdateStatus()
 }
-async function launchWorker(job: UpdateJob, node = which('node')): Promise<void> {
+async function launchWorker(job: UpdateJob, node?: string): Promise<void> {
+  await loadLoginEnv()
+  node ??= which('node') ?? undefined
   if (!node) throw new Error('Node.js is missing; cannot resume update worker')
   lastLaunch = Date.now()
   await runDetached('update-worker', 'exec "$1" "$2" "$3"', [node, join(job.directory, 'worker.mjs'), join(job.directory, 'job.json')])
@@ -187,22 +215,43 @@ const alive = (pid: number | undefined) => { if (!pid) return false; try { proce
 export async function pollUpdateJob(): Promise<void> {
   if (polling) return
   polling = true
+  let activeJob = false
+  let nextDelay: number | null = null
   try {
     const id = readUpdateFile<{ id?: string }>(join(updateRoot(), 'current.json'))?.id
-    if (id && id === settledJob) return
+    if (!id || id === settledJob) { stopMonitor(); return }
     const current = currentUpdate()
-    if (!current) return
+    if (!current) { stopMonitor(); return }
     const { job, state } = current
     // Only on change: reflecting every second re-emitted update:status (tray rebuild, renderer IPC, fault sweep) for the whole build.
     if (status.jobId !== job.id || status.phase !== state.phase || status.message !== state.message) reflect(job, state)
     if (finishedUpdate(state.phase)) {
       // A worker that failed after our handoff leaves this process running; reopen it for work.
       if (handingOff) handingOff = false
-      resumeRunAdmissions()
+      resumeRunAdmissions(UPDATE_PAUSE)
       if (state.phase === 'rolled-back' && kvGet<string>('update:failedCommit') !== job.commit) kvSet('update:failedCommit', job.commit)
-      if (await notifyResult(job, state)) settledJob = job.id
+      const notice = await notifyResult(job, state)
+      const latestId = readUpdateFile<{ id?: string }>(join(updateRoot(), 'current.json'))?.id
+      const replaced = Boolean(latestId && latestId !== job.id)
+      if (notice.done) {
+        if (!replaced) settledJob = job.id
+        const continuation = join(job.directory, 'continuation.json')
+        if (state.phase === 'succeeded' && job.actor === 'agent' && job.callerRunId && !existsSync(continuation)) {
+          const caller = getRun(job.callerRunId)
+          if (caller?.conversationKey && ['slack', 'imessage', 'ui'].includes(caller.trigger)) {
+            continueAfterUpdate(caller)
+            writeFileSync(continuation, JSON.stringify({ callerRunId: caller.id, startedAt: Date.now() }), { mode: 0o600, flag: 'wx' })
+          }
+        }
+        if (replaced) nextDelay = MONITOR_POLL_MS
+        else stopMonitor()
+      } else {
+        nextDelay = replaced ? MONITOR_POLL_MS : Math.max(MONITOR_POLL_MS, (notice.retryAt ?? Date.now() + 60_000) - Date.now())
+      }
       return
     }
+    activeJob = true
+    nextDelay = MONITOR_POLL_MS
     if (!alive(state.workerPid) && Date.now() - lastLaunch > 30000) await launchWorker(job)
     if (state.phase !== 'ready' || handingOff) { idleSince = 0; return }
     const stale = readUpdateFile<{ pid?: number }>(join(job.directory, 'handoff.json'))
@@ -212,7 +261,7 @@ export async function pollUpdateJob(): Promise<void> {
     if (activeRunIds().length || pendingCompletions() || loginsBusyForUpdate()) { idleSince = 0; return }
     if (!idleSince) { idleSince = Date.now(); return }
     if (Date.now() - idleSince < 5000) return
-    if (!pauseRunAdmissions('Jarvis is installing an update. Please resend after it restarts.', false)) { idleSince = 0; return }
+    if (!pauseRunAdmissions(UPDATE_PAUSE, false)) { idleSince = 0; return }
     // Automatic updates used to close a visible window and relaunch hidden, looking like a random Cmd-Q.
     // Visibility can change while the worker builds, so capture it at handoff, not when the job was queued.
     const reopen = job.reopen || BrowserWindow.getAllWindows().some((window) => !window.isDestroyed() && window.isVisible())
@@ -223,25 +272,29 @@ export async function pollUpdateJob(): Promise<void> {
     set({ state: 'installing', message: 'All work and replies finished. Restarting with the prepared update.' })
     setTimeout(() => app.quit(), 100).unref()
   } catch (err) {
-    if (!handingOff) resumeRunAdmissions()
+    if (!handingOff) resumeRunAdmissions(UPDATE_PAUSE)
     set({ state: 'error', message: errText(err) })
-  } finally { polling = false }
+    if (activeJob) nextDelay = MONITOR_ERROR_RETRY_MS
+  } finally {
+    polling = false
+    if (nextDelay !== null) scheduleMonitor(nextDelay)
+  }
 }
-/** True once nothing is left to send for this job. */
-async function notifyResult(job: UpdateJob, state: UpdateJobState): Promise<boolean> {
+/** Done once nothing is left to send for this job; otherwise returns the next retry time. */
+async function notifyResult(job: UpdateJob, state: UpdateJobState): Promise<{ done: boolean; retryAt?: number }> {
   const file = join(job.directory, 'notification.json')
   const notice = readUpdateFile<{ desktop?: boolean; chat?: string; retryAt?: number; attempts?: number }>(file) ?? {}
   const title = state.phase === 'succeeded' ? 'Jarvis update completed' : state.phase === 'rolled-back' ? 'Jarvis update rolled back' : 'Jarvis update failed'
-  const text = `${title}: ${state.message} (job ${job.id.slice(0, 8)})`
+  const text = state.phase === 'succeeded' ? `updated to ${job.commit.slice(0, 7)}` : state.phase === 'rolled-back' ? `update to ${job.commit.slice(0, 7)} rolled back` : `update to ${job.commit.slice(0, 7)} failed`
   if (!notice.desktop) {
     new Notification({ title, body: state.message }).show()
     notice.desktop = true; writeUpdateFile(file, notice)
     audit('system', 'system', text)
   }
-  if (!job.reply || notice.chat === 'sent' || notice.chat === 'uncertain' || (notice.attempts ?? 0) >= 5) return true
-  if ((notice.retryAt ?? 0) > Date.now()) return false
+  if (!job.reply || notice.chat === 'sent' || notice.chat === 'uncertain' || (notice.attempts ?? 0) >= 5) return { done: true }
+  if ((notice.retryAt ?? 0) > Date.now()) return { done: false, retryAt: notice.retryAt }
   // Record intent before sending: if we crash after delivery, don't send a duplicate on restart.
-  if (notice.chat === 'sending') { notice.chat = 'uncertain'; writeUpdateFile(file, notice); return true }
+  if (notice.chat === 'sending') { notice.chat = 'uncertain'; writeUpdateFile(file, notice); return { done: true } }
   notice.chat = 'sending'; notice.attempts = (notice.attempts ?? 0) + 1; writeUpdateFile(file, notice)
   try { await deliver(job.reply.gateway, job.reply.target, text); notice.chat = 'sent' }
   catch (err) {
@@ -249,7 +302,18 @@ async function notifyResult(job: UpdateJob, state: UpdateJobState): Promise<bool
     notice.retryAt = Date.now() + 60000
   }
   writeUpdateFile(file, notice)
-  return notice.chat === 'sent' || notice.chat === 'uncertain'
+  return notice.chat === 'sent' || notice.chat === 'uncertain' || (notice.attempts ?? 0) >= 5
+    ? { done: true }
+    : { done: false, retryAt: notice.retryAt }
+}
+
+/** The service may win the launch race; restore the window without relying on a second process to activate it. */
+export function reopenAfterUpdate(): boolean {
+  const current = currentUpdate()
+  if (!current || current.state.phase !== 'verifying' || current.job.commit !== status.currentCommit) return false
+  const { job } = current
+  const handoff = readUpdateFile<{ jobId: string; commit: string; reopen?: boolean }>(join(job.directory, 'handoff.json'))
+  return handoff?.jobId === job.id && handoff.commit === job.commit && (handoff.reopen ?? job.reopen)
 }
 
 export function markHealthy(): void {
@@ -275,7 +339,6 @@ async function tick(): Promise<void> {
 }
 export function startUpdater(): void {
   stopUpdater(); stopped = false
-  monitor = setInterval(() => void pollUpdateJob(), 1000); monitor.unref()
   void pollUpdateJob()
   const schedule = () => { if (!stopped) timer = setTimeout(() => void tick().catch(err => set({ state: 'error', message: errText(err) })).finally(schedule), cfg().update.checkHours * 3600000) }
   timer = setTimeout(() => void tick().catch(err => set({ state: 'error', message: errText(err) })).finally(schedule), 120000)
@@ -283,7 +346,7 @@ export function startUpdater(): void {
 export function stopUpdater(): void {
   stopped = true
   if (timer) clearTimeout(timer)
-  if (monitor) clearInterval(monitor)
-  timer = monitor = null
+  stopMonitor()
+  timer = null
   // The independent update worker deliberately remains alive.
 }

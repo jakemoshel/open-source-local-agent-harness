@@ -41,13 +41,21 @@ export function runSkillActivity(runId: string): { loaded: boolean; saved: boole
   return { loaded: rows.some(r => r.action === 'loaded'), saved: rows.some(r => r.action === 'saved') }
 }
 
+const skillStatsStmts = new WeakMap<ReturnType<typeof getDb>, ReturnType<ReturnType<typeof getDb>['prepare']>>()
+
 export function skillStats(since = 0): SkillUsage[] {
-  return getDb().prepare(`SELECT a.name,
-    SUM(a.action = 'suggested') suggested, SUM(a.action = 'loaded') loaded,
-    SUM(a.action = 'loaded' AND r.status = 'succeeded') succeeded,
-    SUM(a.action = 'loaded' AND r.status = 'failed') failed,
-    MAX(CASE WHEN a.action = 'loaded' THEN a.ts END) lastLoadedAt
-    FROM skill_activity a JOIN runs r ON r.id = a.run_id WHERE a.ts >= ? GROUP BY a.name ORDER BY loaded DESC, a.name`).all(since) as SkillUsage[]
+  const db = getDb()
+  let st = skillStatsStmts.get(db)
+  if (!st) {
+    st = db.prepare(`SELECT a.name,
+      SUM(a.action = 'suggested') suggested, SUM(a.action = 'loaded') loaded,
+      SUM(a.action = 'loaded' AND r.status = 'succeeded') succeeded,
+      SUM(a.action = 'loaded' AND r.status = 'failed') failed,
+      MAX(CASE WHEN a.action = 'loaded' THEN a.ts END) lastLoadedAt
+      FROM skill_activity a JOIN runs r ON r.id = a.run_id WHERE a.ts >= ? GROUP BY +a.name ORDER BY loaded DESC, a.name`)
+    skillStatsStmts.set(db, st)
+  }
+  return st.all(since) as SkillUsage[]
 }
 
 /** Hermes-style skill quality evaluation: calculates success rates, health, and actionable recommendations. */

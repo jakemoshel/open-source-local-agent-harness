@@ -2,7 +2,8 @@ import { lookup } from 'node:dns/promises'
 import { BlockList, isIP } from 'node:net'
 const privateNetworks = new BlockList()
 for (const [address, prefix] of [['0.0.0.0', 8], ['10.0.0.0', 8], ['127.0.0.0', 8], ['169.254.0.0', 16], ['172.16.0.0', 12], ['192.168.0.0', 16], ['100.64.0.0', 10], ['198.18.0.0', 15], ['224.0.0.0', 4], ['240.0.0.0', 4]]) privateNetworks.addSubnet(address as string, prefix as number, 'ipv4')
-for (const [address, prefix] of [['::', 128], ['::1', 128], ['fc00::', 7], ['fe80::', 10], ['ff00::', 8]]) privateNetworks.addSubnet(address as string, prefix as number, 'ipv6')
+// ::/96 also covers IPv4-compatible forms (::127.0.0.1); 64:ff9b::/96 and 64:ff9b:1::/48 embed IPv4 through NAT64.
+for (const [address, prefix] of [['::', 96], ['::1', 128], ['64:ff9b::', 96], ['64:ff9b:1::', 48], ['fc00::', 7], ['fe80::', 10], ['ff00::', 8]]) privateNetworks.addSubnet(address as string, prefix as number, 'ipv6')
 function isPublicAddress(address: string): boolean {
   const family = isIP(address)
   return !!family && !privateNetworks.check(address, family === 4 ? 'ipv4' : 'ipv6')

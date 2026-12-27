@@ -1,7 +1,7 @@
-import { isOwner, OWNER_ID, withProfile } from '../profile-context'
 import type { GatewayStatus } from '@shared/types'
 import { bus } from '../bus'
 import { cfg } from '../config'
+import { remoteMcpOwnerText } from '../remote-mcp'
 import { createIMessage } from './imessage'
 import { createSlack } from './slack'
 import { withRetry, type Gateway } from './types'
@@ -12,7 +12,7 @@ const emit = () => bus.emit('gateway:update', gatewayStatuses())
 
 const gateways: Record<Name, Gateway> = {
   slack: createSlack(emit),
-  imessage: createIMessage(emit)
+  imessage: createIMessage(emit, (name, target, text) => gateways[name].send(target, text, true), remoteMcpOwnerText)
 }
 const names = Object.keys(gateways) as Name[]
 
@@ -94,8 +94,12 @@ export function gatewayStatuses(): GatewayStatus[] {
 }
 
 /** Proactive messages (schedules, recovered runs) wait out a gateway reconnect for a few minutes before giving up. */
-export async function deliver(name: Name, target: string, text: string): Promise<void> {
-  await withProfile(OWNER_ID, () => withRetry(() => gateways[name].send(target, text), [5000, 15_000, 30_000, 60_000, 120_000]))
+export async function deliver(name: Name, target: string, text: string, literal = false): Promise<void> {
+  await withRetry(() => gateways[name].send(target, text, literal), [5000, 15_000, 30_000, 60_000, 120_000])
+}
+
+export function gatewayReplies(name: Name, target: string) {
+  return gateways[name].replies(target)
 }
 
 export function startGateways(): void {
@@ -105,7 +109,7 @@ export function startGateways(): void {
   if (listening) return
   listening = true
   bus.on('config:changed', (kind: string) => {
-    if (stopped || !isOwner()) return
+    if (stopped) return
     if (kind === 'config') void syncGateways()
     if (kind === 'env') void syncGateways(true)
   })

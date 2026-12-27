@@ -5,11 +5,10 @@ import { promisify } from 'node:util'
 import type { ProviderId } from '@shared/types'
 import { claudeBinary, codexBinary } from './auth'
 import { agentEnv } from './env'
-import { ROOT_HOME } from './profile-context'
-import { which } from './paths'
+import { HOME, clearWhichCache, loadLoginEnv, which } from './paths'
 
 const run = promisify(execFile)
-const cliPrefix = join(ROOT_HOME, 'cli')
+const cliPrefix = join(HOME, 'cli')
 const packages: Record<ProviderId, string> = {
   claude: '@anthropic-ai/claude-code',
   codex: '@openai/codex'
@@ -49,6 +48,7 @@ async function runPostinstall(id: ProviderId): Promise<void> {
 export function installMissingClis(): Promise<ProviderId[]> {
   if (installing) return installing
   installing = (async () => {
+    await loadLoginEnv()
     const missing: ProviderId[] = []
     for (const id of ['claude', 'codex'] as const) if (!(await cliWorks(binaryFor(id)))) missing.push(id)
     if (!missing.length) return []
@@ -61,7 +61,8 @@ export function installMissingClis(): Promise<ProviderId[]> {
         timeout: 5 * 60_000,
         maxBuffer: 2 * 1024 * 1024
       })
-      for (const id of missing) if (!(await cliWorks(binaryFor(id)))) await runPostinstall(id)
+      clearWhichCache()
+      for (const id of missing) if (!(await cliWorks(binaryFor(id)))) { await runPostinstall(id); clearWhichCache() }
     } catch (err) {
       const e = err as Error & { stderr?: string }
       throw new Error(`CLI install failed: ${(e.stderr || e.message).trim().split('\n').slice(-4).join(' ')}`)

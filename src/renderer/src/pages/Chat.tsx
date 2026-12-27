@@ -1,15 +1,17 @@
-import { useEffect, useRef, useState } from 'react'
+import { memo, useEffect, useMemo, useRef, useState } from 'react'
 import { Link, useNavigate, useParams } from 'react-router-dom'
 import { ArrowUp, Calendar, ChevronRight, FolderOpen, Hash, MessageSquare, MonitorSmartphone, Plus, RotateCcw, Search, Square } from 'lucide-react'
 import type { ConversationSummary, HarnessConfig, LiveDelta, ProviderId, Run, RunEvent, RunTrigger } from '@shared/types'
 import { call, useBus, useOp } from '@/lib/api'
+import { createDeltaBuffer, needsConversationReload, patchConversationSummaries, type DeltaBuffer } from '@/lib/live-state'
+import { syncMatchesChannels } from '@/lib/op-refresh'
 import { EffortSelect, ModelSelect } from '@/components/ModelPicker'
 import { ago, duration, shortPath, tokens } from '@/lib/format'
 import { cx } from '@/lib/cx'
 import { ClaudeMark, CodexMark } from '@/components/NewRun'
 import { Button, Mark, StatusDot } from '@/components/ui'
 import { useAction, useToast } from '@/components/toast'
-import { ACTIVE, Transcript, toBlocks } from './RunDetail'
+import { ACTIVE, type Block, type RunEventStore, Transcript, createRunEventStore } from './RunDetail'
 
 const sourceIcon: Partial<Record<RunTrigger, React.ReactNode>> = {
   ui: <MonitorSmartphone className="size-3.5" />,
@@ -18,7 +20,7 @@ const sourceIcon: Partial<Record<RunTrigger, React.ReactNode>> = {
   schedule: <Calendar className="size-3.5" />
 }
 
-const sourceLabel: Record<RunTrigger, string> = { ui: 'App', imessage: 'iMessage', slack: 'Slack', schedule: 'Schedules', imported: 'Imported', agent: 'Agent', bench: 'Benchmark' }
+const sourceLabel: Record<RunTrigger, string> = { ui: 'App', imessage: 'iMessage', slack: 'Slack', schedule: 'Schedules', imported: 'Imported', agent: 'Agent', bench: 'Benchmark', webhook: 'Webhook', mcp: 'Agent via MCP' }
 
 const SUGGESTIONS = [
   'What’s on my plate today?',
@@ -40,8 +42,34 @@ function store(key: string, value: unknown): void {
 
 /** Long groups show their newest chats; the rest are one click away. */
 const PREVIEW = 8
+/** Threads open on their newest turns; older pages load on demand to keep DOM and IPC bounded. */
+const THREAD_PAGE_SIZE = 20
+/** Initial page (20) + 24 extra pages = 500 runs, matching runs_events_many's 500-ID limit. */
+const MAX_DEEP_LINK_PAGES = 24
 /** Background and imported threads start folded so live chats stay in view. */
 const FOLDED_BY_DEFAULT = ['source:imported', 'source:bench', 'source:agent']
+
+function compareRuns(a: Run, b: Run): number {
+  return a.createdAt - b.createdAt || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)
+}
+
+function mergeRuns(prev: Run[], incoming: Run[]): Run[] {
+  const seen = new Set(incoming.map((r) => r.id))
+  return [...incoming, ...prev.filter((x) => !seen.has(x.id))].sort(compareRuns)
+}
+
+function deepLinkTarget(): { runId: string | null; query: string | null } {
+  if (typeof window === 'undefined' || !window.location) return { runId: null, query: null }
+  const search = new URLSearchParams(window.location.search ?? '')
+  const hash = window.location.hash ?? ''
+  const qIdx = hash.indexOf('?')
+  const hashParams = qIdx >= 0 ? new URLSearchParams(hash.slice(qIdx + 1)) : null
+  const hashRun = hash.match(/#run-([^&#?]+)/)
+  return {
+    runId: search.get('run') || hashParams?.get('run') || (hashRun ? decodeURIComponent(hashRun[1]) : null),
+    query: search.get('q') || hashParams?.get('q') || null
+  }
+}
 
 function groupChats(chats: ConversationSummary[], by: Grouping): Group[] {
   // Running chats sit on top whatever the grouping, like an inbox's unread section.
@@ -63,14 +91,60 @@ function groupChats(chats: ConversationSummary[], by: Grouping): Group[] {
   return groups.filter((g) => g.chats.length)
 }
 
-function Sidebar({ active }: { active: string | null }) {
+const DEFAULT_SOURCE_ICON = <MonitorSmartphone className="size-3.5" />
+
+const SidebarRow = memo(function SidebarRow({
+  chat,
+  isActive,
+  query
+}: {
+  chat: ConversationSummary
+  isActive: boolean
+  query: string
+}) {
+  return (
+    <Link
+      to={query ? `/chat/${encodeURIComponent(chat.key)}?q=${encodeURIComponent(query)}` : `/chat/${encodeURIComponent(chat.key)}`}
+      title={`${chat.title}\n${sourceLabel[chat.source] ?? chat.source} · ${chat.turns} turn${chat.turns === 1 ? '' : 's'}`}
+      className={cx('flex items-center gap-2 rounded-md px-2 py-1.5 text-[13px]', isActive ? 'bg-bg-3 text-fg' : 'text-fg-2 hover:bg-hover hover:text-fg')}
+    >
+      <span className="shrink-0 text-fg-3">{sourceIcon[chat.source] ?? DEFAULT_SOURCE_ICON}</span>
+      <span className="min-w-0 flex-1 truncate">{chat.title}</span>
+      {ACTIVE.has(chat.lastStatus) ? <StatusDot status={chat.lastStatus} className="size-2" /> : <span className="shrink-0 text-[11px] text-fg-3">{ago(chat.updatedAt).replace(' ago', '')}</span>}
+    </Link>
+  )
+})
+
+const Sidebar = memo(function Sidebar({ active }: { active: string | null }) {
   const [q, setQ] = useState('')
   const [by, setBy] = useState<Grouping>(() => stored('chat.sidebar.groupBy', 'date'))
   const [folded, setFolded] = useState<string[]>(() => stored('chat.sidebar.folded', FOLDED_BY_DEFAULT))
   const [expanded, setExpanded] = useState<string[]>([])
-  const { data } = useOp<ConversationSummary[]>('conversations_list', { limit: 300, q: q || undefined }, { refreshOn: ['run:update'], throttleMs: 500 })
+  const { data, setData, reload } = useOp<ConversationSummary[]>(
+    'conversations_list',
+    { limit: 300, q: q || undefined },
+    { refreshOn: q ? ['run:update'] : [], throttleMs: 500 }
+  )
+  const dataRef = useRef<ConversationSummary[] | null>(null)
+  dataRef.current = data
+  useBus(q ? [] : ['run:update', 'window:sync'], (channel, payload) => {
+    if (channel === 'window:sync') {
+      if (syncMatchesChannels(payload, ['run:update'])) void reload()
+      return
+    }
+    if (!payload) {
+      void reload()
+      return
+    }
+    const run = payload as Run
+    if (needsConversationReload(dataRef.current, run, 300)) {
+      void reload()
+      return
+    }
+    setData((prev) => patchConversationSummaries(prev, run, 300))
+  })
   const navigate = useNavigate()
-  const groups = groupChats(data ?? [], by)
+  const groups = useMemo(() => groupChats(data ?? [], by), [data, by])
   const toggle = (id: string) => setFolded((f) => {
     const next = f.includes(id) ? f.filter((x) => x !== id) : [...f, id]
     store('chat.sidebar.folded', next)
@@ -115,16 +189,7 @@ function Sidebar({ active }: { active: string | null }) {
               {open && (
                 <div className="space-y-px">
                   {shown.map((c) => (
-                    <Link
-                      key={c.key}
-                      to={`/chat/${encodeURIComponent(c.key)}`}
-                      title={`${c.title}\n${sourceLabel[c.source] ?? c.source} · ${c.turns} turn${c.turns === 1 ? '' : 's'}`}
-                      className={cx('flex items-center gap-2 rounded-md px-2 py-1.5 text-[13px]', c.key === active ? 'bg-bg-3 text-fg' : 'text-fg-2 hover:bg-hover hover:text-fg')}
-                    >
-                      <span className="shrink-0 text-fg-3">{sourceIcon[c.source] ?? <MonitorSmartphone className="size-3.5" />}</span>
-                      <span className="min-w-0 flex-1 truncate">{c.title}</span>
-                      {ACTIVE.has(c.lastStatus) ? <StatusDot status={c.lastStatus} className="size-2" /> : <span className="shrink-0 text-[11px] text-fg-3">{ago(c.updatedAt).replace(' ago', '')}</span>}
-                    </Link>
+                    <SidebarRow key={c.key} chat={c} isActive={c.key === active} query={q} />
                   ))}
                   {g.chats.length > shown.length && (
                     <button onClick={() => setExpanded((x) => [...x, g.id])} className="w-full rounded-md px-2 py-1 text-left text-[12px] text-fg-3 hover:bg-hover hover:text-fg">
@@ -140,9 +205,9 @@ function Sidebar({ active }: { active: string | null }) {
       </div>
     </aside>
   )
-}
+})
 
-function Composer({
+const Composer = memo(function Composer({
   disabled,
   running,
   onSend,
@@ -246,65 +311,231 @@ function Composer({
       </div>
     </div>
   )
+})
+
+const EMPTY_BLOCKS: Block[] = []
+
+interface RunEventEntry {
+  store: RunEventStore
+  version: number
 }
+
+const RunTurn = memo(function RunTurn({ run, entry, live }: { run: Run; entry?: RunEventEntry; live: string }) {
+  const active = ACTIVE.has(run.status)
+  return (
+    <div data-run-id={run.id}>
+      <Transcript blocks={entry ? entry.store.blocks : EMPTY_BLOCKS} version={entry?.version} live={live} active={active} hideToolSearch />
+      {run.error && <div className="selectable mt-2 rounded-md border border-red/30 bg-red/8 px-3 py-2 text-[13px] text-red">{run.error}</div>}
+      {!active && (
+        <div className="mt-1 flex items-center gap-3 text-[11px] text-fg-3">
+          <Link to={`/runs/${run.id}`} className="hover:text-fg">
+            View run
+          </Link>
+          <span title={run.triggerRef ?? undefined}>{sourceLabel[run.trigger]}</span>
+          <span>{run.provider === 'claude' ? 'Claude Code' : 'Codex'}</span>
+          <span>{duration(run.startedAt, run.finishedAt)}</span>
+          {run.usage && <span>{tokens(run.usage.inputTokens + run.usage.outputTokens)} tokens</span>}
+        </div>
+      )}
+    </div>
+  )
+})
 
 export function Chat() {
   const params = useParams<{ key?: string }>()
   const key = params.key ? decodeURIComponent(params.key) : null
+  const linkTarget = deepLinkTarget()
+  const targetKey = `${linkTarget.runId ?? ''}\0${linkTarget.query ?? ''}`
   const navigate = useNavigate()
   const act = useAction()
   const toast = useToast()
   const { data: config } = useOp<HarnessConfig>('config_get', {}, { refreshOn: ['config:changed'] })
   const [runs, setRuns] = useState<Run[]>([])
-  const [events, setEvents] = useState<Record<string, RunEvent[]>>({})
+  const [events, setEvents] = useState<Record<string, RunEventEntry>>({})
   const [live, setLive] = useState<Record<string, string>>({})
   const [provider, setProvider] = useState<ProviderId>('claude')
   const [model, setModel] = useState('')
   const [effort, setEffort] = useState('')
   const [cwd, setCwd] = useState('')
   const [sidebar, setSidebar] = useState(() => stored('chat.sidebar.open', true))
+  const [hasOlder, setHasOlder] = useState(false)
+  const [loadingOlder, setLoadingOlder] = useState(false)
   const scroller = useRef<HTMLDivElement>(null)
   const stick = useRef(true)
+  const loadingOlderRef = useRef(false)
+  const oldestRef = useRef<{ before: number; beforeId: string } | null>(null)
+  const prependAnchor = useRef<{ scrollHeight: number; scrollTop: number } | null>(null)
+  const pendingJump = useRef<string | null>(null)
   /** The open thread's run ids, updated synchronously: bus events can arrive before React re-renders. */
   const ids = useRef(new Set<string>())
+  const storesRef = useRef(new Map<string, RunEventStore>())
+  const deltaBufferRef = useRef<DeltaBuffer | null>(null)
+  if (!deltaBufferRef.current) {
+    deltaBufferRef.current = createDeltaBuffer({
+      onFlush: (batch) => {
+        setLive((l) => {
+          const next = { ...l }
+          for (const [id, text] of Object.entries(batch)) {
+            next[id] = (next[id] ?? '') + text
+          }
+          return next
+        })
+      }
+    })
+  }
+  const deltaBuffer = deltaBufferRef.current
   const current = useRef(key)
   current.current = key
   /** Preserve pickers and the first run's stream when opening a thread from this composer. */
   const started = useRef<{ key: string; runId?: string } | null>(null)
 
+  const defaultProvider = config?.defaultProvider
   useEffect(() => {
-    if (!key && config) setProvider(config.defaultProvider)
-  }, [key, config])
+    if (!key && defaultProvider) setProvider(defaultProvider)
+  }, [key, defaultProvider])
 
-  const loadThread = async (k: string) => {
-    const list = (await call<Run[]>('runs_list', { conversationKey: k, limit: 500 })).sort((a, b) => a.createdAt - b.createdAt)
+  const mergeEvents = (events: Record<string, RunEvent[]>) => {
+    const updates: Record<string, RunEventEntry> = {}
+    for (const [id, fetched] of Object.entries(events)) {
+      let store = storesRef.current.get(id)
+      const isNew = !store
+      if (!store) {
+        store = createRunEventStore()
+        storesRef.current.set(id, store)
+      }
+      if (store.merge(fetched) || isNew) updates[id] = { store, version: store.version }
+    }
+    if (Object.keys(updates).length) setEvents((m) => ({ ...m, ...updates }))
+  }
+
+  const loadThread = async (k: string, { preserveComposer = false, syncOnly = false } = {}) => {
+    const target = deepLinkTarget()
+    const [history, choice] = await Promise.all([
+      call<Run[]>('runs_list', { conversationKey: k, limit: THREAD_PAGE_SIZE + 1 }),
+      preserveComposer || syncOnly ? Promise.resolve(null) : call<{ provider: ProviderId; model?: string; effort?: string }>('chat_model_get', { key: k })
+    ])
+    let more = history.length > THREAD_PAGE_SIZE
+    let loaded = more ? history.slice(0, THREAD_PAGE_SIZE) : history
+    const needle = target.query?.trim().toLowerCase() || null
+    const findMatch = (xs: Run[]) =>
+      target.runId
+        ? xs.find((r) => r.id === target.runId)?.id ?? null
+        : needle
+          ? xs.find((r) => r.prompt.toLowerCase().includes(needle) || r.title.toLowerCase().includes(needle))?.id ?? null
+          : null
+
+    let matchedId = findMatch(loaded)
+    // Deep links to an older run or search hit page back until the target turn is loaded.
+    for (let pages = 0; (target.runId || needle) && !matchedId && more && pages < MAX_DEEP_LINK_PAGES; pages++) {
+      if (current.current !== k) return
+      const oldest = loaded.reduce((min, r) => (compareRuns(r, min) < 0 ? r : min))
+      const older = await call<Run[]>('runs_list', { conversationKey: k, limit: THREAD_PAGE_SIZE + 1, before: oldest.createdAt, beforeId: oldest.id })
+      more = older.length > THREAD_PAGE_SIZE
+      const page = more ? older.slice(0, THREAD_PAGE_SIZE) : older
+      if (!page.length) { more = false; break }
+      loaded = [...loaded, ...page]
+      matchedId = findMatch(page)
+    }
+
+    const list = [...loaded].sort(compareRuns)
     // A slow answer for the chat we just left must not replace the one now open.
     if (current.current !== k) return
     for (const r of list) ids.current.add(r.id)
-    setRuns((xs) => [...list, ...xs.filter((x) => !list.some((r) => r.id === x.id))].sort((a, b) => a.createdAt - b.createdAt))
-    const last = list[list.length - 1]
-    if (last) {
-      setProvider(last.provider)
-      setModel(last.model && last.model !== config?.providers[last.provider].model ? last.model : '')
-      setCwd(last.cwd)
+    const prevOldest = oldestRef.current
+    if ((!preserveComposer && !syncOnly) || !prevOldest || (list[0] && compareRuns(list[0], { createdAt: prevOldest.before, id: prevOldest.beforeId } as Run) < 0)) {
+      oldestRef.current = list[0] ? { before: list[0].createdAt, beforeId: list[0].id } : null
+      setHasOlder(more)
     }
-    const evs = await call<Record<string, RunEvent[]>>('runs_events_many', { ids: list.map((r) => r.id) })
+    if (matchedId && !syncOnly) {
+      pendingJump.current = matchedId
+      stick.current = false
+    }
+    setRuns((xs) => mergeRuns(xs, list))
+    if (syncOnly) {
+      for (const r of list) {
+        if (!ACTIVE.has(r.status)) deltaBuffer.clear(r.id)
+      }
+      setLive((l) => {
+        let changed = false
+        const next = { ...l }
+        for (const r of list) {
+          if (!ACTIVE.has(r.status) && next[r.id]) {
+            next[r.id] = ''
+            changed = true
+          }
+        }
+        return changed ? next : l
+      })
+    }
+    if (choice) {
+      const last = list[list.length - 1]
+      setProvider(choice.provider)
+      setModel(choice.model ?? '')
+      setEffort(choice.effort ?? '')
+      if (last) setCwd(last.cwd)
+    }
+    if (!list.length) return
+    const evs = await call<Record<string, RunEvent[]>>('runs_events_many', { ids: list.map((r) => r.id), compact: true })
     if (current.current !== k) return
     // Events that streamed in while loading are kept; the fetched history fills in the rest.
-    setEvents((m) => {
-      const merged = { ...m }
-      for (const [id, fetched] of Object.entries(evs)) {
-        const seen = new Set(fetched.map((e) => e.seq))
-        merged[id] = [...fetched, ...(m[id] ?? []).filter((e) => !seen.has(e.seq))].sort((a, b) => a.seq - b.seq)
-      }
-      return merged
-    })
+    mergeEvents(evs)
   }
 
+  const loadOlder = async () => {
+    const k = current.current
+    const cursor = oldestRef.current
+    if (!k || !hasOlder || loadingOlderRef.current || !cursor) return
+    loadingOlderRef.current = true
+    setLoadingOlder(true)
+    try {
+      const older = await call<Run[]>('runs_list', { conversationKey: k, limit: THREAD_PAGE_SIZE + 1, before: cursor.before, beforeId: cursor.beforeId })
+      if (current.current !== k) return
+      const more = older.length > THREAD_PAGE_SIZE
+      const page = (more ? older.slice(0, THREAD_PAGE_SIZE) : older).sort(compareRuns)
+      if (!page.length) {
+        setHasOlder(false)
+        return
+      }
+      const evs = await call<Record<string, RunEvent[]>>('runs_events_many', { ids: page.map((r) => r.id), compact: true })
+      if (current.current !== k) return
+      for (const r of page) ids.current.add(r.id)
+      oldestRef.current = { before: page[0].createdAt, beforeId: page[0].id }
+      const el = scroller.current
+      if (el) prependAnchor.current = { scrollHeight: el.scrollHeight, scrollTop: el.scrollTop }
+      stick.current = false
+      setHasOlder(more)
+      setRuns((xs) => mergeRuns(xs, page))
+      mergeEvents(evs)
+    } finally {
+      loadingOlderRef.current = false
+      if (current.current === k) setLoadingOlder(false)
+    }
+  }
+
+  const prevKey = useRef<string | null | undefined>(undefined)
   useEffect(() => {
+    const sameChat = prevKey.current === key && key !== null
+    prevKey.current = key
+    if (sameChat) {
+      if (targetKey !== '\0') void loadThread(key, { preserveComposer: true }).catch(() => undefined)
+      else {
+        pendingJump.current = null
+        stick.current = true
+        if (scroller.current) scroller.current.scrollTop = scroller.current.scrollHeight
+      }
+      return
+    }
     setRuns([])
+    storesRef.current = new Map()
+    deltaBuffer.reset()
     setEvents({})
     setLive({})
+    setHasOlder(false)
+    setLoadingOlder(false)
+    loadingOlderRef.current = false
+    oldestRef.current = null
+    prependAnchor.current = null
+    pendingJump.current = null
     const own = started.current?.key === key ? started.current : null
     started.current = null
     ids.current = new Set(own?.runId ? [own.runId] : [])
@@ -316,7 +547,7 @@ export function Chat() {
     }
     if (key) void loadThread(key).catch(() => undefined)
     else setCwd('')
-  }, [key])
+  }, [key, targetKey])
 
   // ⌘B shows or hides the chat list, as in Hermes.
   useEffect(() => {
@@ -332,33 +563,79 @@ export function Chat() {
     return () => window.removeEventListener('keydown', onKey)
   }, [])
 
+  useBus(['window:sync'], (_channel, payload) => {
+    if (key && syncMatchesChannels(payload, ['run:event', 'run:update'])) {
+      void loadThread(key, { syncOnly: true }).catch(() => undefined)
+    }
+  })
+
   useBus(['run:event', 'run:delta', 'run:update'], (channel, payload) => {
     if (channel === 'run:update') {
       const r = payload as Run | null
       if (!r || !key || r.conversationKey !== key) return
       ids.current.add(r.id)
       setRuns((xs) => (xs.some((x) => x.id === r.id) ? xs.map((x) => (x.id === r.id ? r : x)) : [...xs, r].sort((a, b) => a.createdAt - b.createdAt)))
-      if (!ACTIVE.has(r.status)) setLive((l) => ({ ...l, [r.id]: '' }))
+      if (!ACTIVE.has(r.status)) {
+        deltaBuffer.clear(r.id)
+        setLive((l) => (l[r.id] ? { ...l, [r.id]: '' } : l))
+      }
     } else if (channel === 'run:event') {
       const ev = payload as RunEvent
       // Only this thread's runs: other chats' events would pile up in memory unseen.
       if (!ids.current.has(ev.runId)) return
-      setEvents((m) => {
-        const cur = m[ev.runId] ?? []
-        return cur.some((x) => x.seq === ev.seq) ? m : { ...m, [ev.runId]: [...cur, ev] }
-      })
-      if (ev.type === 'text' || ev.type === 'tool_call') setLive((l) => ({ ...l, [ev.runId]: '' }))
+      let store = storesRef.current.get(ev.runId)
+      if (!store) {
+        store = createRunEventStore()
+        storesRef.current.set(ev.runId, store)
+      }
+      if (store.append(ev)) {
+        const entry = { store, version: store.version }
+        setEvents((m) => ({ ...m, [ev.runId]: entry }))
+      }
+      if (ev.type === 'text' || ev.type === 'tool_call') {
+        deltaBuffer.clear(ev.runId)
+        setLive((l) => (l[ev.runId] ? { ...l, [ev.runId]: '' } : l))
+      } else if (ev.type === 'error') {
+        deltaBuffer.flush(ev.runId)
+      }
     } else {
       const d = payload as LiveDelta
       if (!ids.current.has(d.runId)) return
-      setLive((l) => ({ ...l, [d.runId]: (l[d.runId] ?? '') + d.text }))
+      deltaBuffer.append(d.runId, d.text)
     }
   })
 
   useEffect(() => {
     const el = scroller.current
-    if (el && stick.current) el.scrollTop = el.scrollHeight
+    if (!el) return
+    if (prependAnchor.current) {
+      const { scrollHeight, scrollTop } = prependAnchor.current
+      prependAnchor.current = null
+      el.scrollTop = scrollTop + (el.scrollHeight - scrollHeight)
+      return
+    }
+    if (pendingJump.current) {
+      const id = pendingJump.current
+      if (!Object.prototype.hasOwnProperty.call(events, id)) return
+      const escaped = typeof CSS !== 'undefined' && typeof CSS.escape === 'function' ? CSS.escape(id) : id.replace(/["\\]/g, '\\$&')
+      const target = el.querySelector(`[data-run-id="${escaped}"]`) as HTMLElement | null
+      if (target) {
+        pendingJump.current = null
+        target.scrollIntoView({ block: 'center' })
+        return
+      }
+    }
+    if (stick.current) el.scrollTop = el.scrollHeight
   }, [events, live, runs.length])
+
+  useEffect(() => {
+    const onVis = () => deltaBuffer.onVisibilityChange()
+    if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVis)
+    return () => {
+      if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVis)
+      deltaBuffer.reset()
+    }
+  }, [deltaBuffer])
 
   const activeRun = runs.find((r) => ACTIVE.has(r.status))
 
@@ -371,6 +648,12 @@ export function Chat() {
     const { run, chatModel, notice, conversationKey: opened } = sent
     // NEW and STOP answer without a run; NEW <text> and a switch in front of a message announce themselves too.
     if (notice) toast(notice)
+    // NEW can return no run. Apply the reset before that early return as well.
+    if (chatModel) {
+      setProvider(chatModel.provider)
+      setModel(chatModel.model ?? '')
+      setEffort(chatModel.effort ?? '')
+    }
     // NEW opens a new chat: bare, an empty one; with text, the chat its first run started in.
     if (!run) {
       if (opened) {
@@ -382,16 +665,21 @@ export function Chat() {
     const target = opened ?? k
     ids.current.add(run.id)
     if (target !== key) started.current = { key: target, runId: run.id }
-    // A typed switch (CLAUDE OPUS, CODEX SOL HIGH, DEFAULT) moves the pickers, so later messages carry it.
-    if (chatModel) {
-      setProvider(chatModel.provider)
-      setModel(chatModel.model ?? '')
-      setEffort(chatModel.effort ?? '')
-    }
     if (target !== key) navigate(`/chat/${encodeURIComponent(target)}`)
     else setRuns((xs) => (xs.some((x) => x.id === run.id) ? xs : [...xs, run]))
     return true
   }
+
+  const sendRef = useRef(send)
+  sendRef.current = send
+  const onSend = useRef((text: string) => sendRef.current(text)).current
+
+  const stop = () => {
+    void act(() => Promise.all(runs.filter((r) => ACTIVE.has(r.status)).map((r) => call('runs_cancel', { id: r.id }))))
+  }
+  const stopRef = useRef(stop)
+  stopRef.current = stop
+  const onStop = useRef(() => stopRef.current()).current
 
   const external = runs[0] && runs[0].trigger !== 'ui' && runs[0].trigger !== 'agent'
 
@@ -403,7 +691,14 @@ export function Chat() {
           <div className="flex h-11 shrink-0 items-center gap-3 border-b border-line bg-bg px-5 text-[13px]">
             <span className="min-w-0 flex-1 truncate font-medium">{runs[0].title}</span>
             <span className="font-mono text-xs text-fg-3">{shortPath(runs[runs.length - 1].cwd)}</span>
-            <Button size="sm" variant="ghost" icon={<RotateCcw className="size-3.5" />} title="Keep this thread but start a fresh agent session" onClick={() => act(() => call('conversation_reset', { key }), 'Next message starts a fresh session')}>
+            <Button size="sm" variant="ghost" icon={<RotateCcw className="size-3.5" />} title="Keep this thread but start a fresh agent session" onClick={async () => {
+              const reset = await act(() => call('conversation_reset', { key }), 'Next message starts a fresh session')
+              if (reset && current.current === key) {
+                setProvider(config?.defaultProvider ?? 'claude')
+                setModel('')
+                setEffort('')
+              }
+            }}>
               Fresh session
             </Button>
           </div>
@@ -413,6 +708,9 @@ export function Chat() {
           onScroll={(e) => {
             const el = e.currentTarget
             stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 120
+            if (el.scrollTop < 120 && hasOlder && !loadingOlderRef.current && runs.length > 0 && !stick.current) {
+              void loadOlder().catch(() => undefined)
+            }
           }}
           className="min-h-0 flex-1 overflow-y-auto"
         >
@@ -430,22 +728,15 @@ export function Chat() {
             </div>
           ) : (
             <div className="mx-auto max-w-3xl space-y-3 px-6 py-6">
-              {runs.map((r) => (
-                <div key={r.id}>
-                  <Transcript blocks={toBlocks(events[r.id] ?? []).filter((b) => !(b.kind === 'tool' && b.call.data.name === 'ToolSearch'))} live={live[r.id] ?? ''} active={ACTIVE.has(r.status)} />
-                  {r.error && <div className="selectable mt-2 rounded-md border border-red/30 bg-red/8 px-3 py-2 text-[13px] text-red">{r.error}</div>}
-                  {!ACTIVE.has(r.status) && (
-                    <div className="mt-1 flex items-center gap-3 text-[11px] text-fg-3">
-                      <Link to={`/runs/${r.id}`} className="hover:text-fg">
-                        View run
-                      </Link>
-                      <span title={r.triggerRef ?? undefined}>{sourceLabel[r.trigger]}</span>
-                      <span>{r.provider === 'claude' ? 'Claude Code' : 'Codex'}</span>
-                      <span>{duration(r.startedAt, r.finishedAt)}</span>
-                      {r.usage && <span>{tokens(r.usage.inputTokens + r.usage.outputTokens)} tokens</span>}
-                    </div>
-                  )}
+              {hasOlder && (
+                <div className="flex justify-center pb-1">
+                  <Button size="sm" variant="ghost" disabled={loadingOlder} onClick={() => void loadOlder().catch(() => undefined)}>
+                    {loadingOlder ? 'Loading earlier turns…' : 'Show earlier turns'}
+                  </Button>
                 </div>
+              )}
+              {runs.map((r) => (
+                <RunTurn key={r.id} run={r} entry={events[r.id]} live={live[r.id] ?? ''} />
               ))}
             </div>
           )}
@@ -455,8 +746,9 @@ export function Chat() {
             {external && <div className="mb-2 text-center text-xs text-fg-3">This thread started in {runs[0].trigger}. Steering an active task also affects its reply there.</div>}
             <Composer
               running={!!activeRun}
-              onSend={send}
-              onStop={() => activeRun && act(() => call('runs_cancel', { id: activeRun.id }))}
+              onSend={onSend}
+              // Like STOP: queued follow-ups go too, or they start as soon as the current turn ends.
+              onStop={onStop}
               provider={provider}
               setProvider={setProvider}
               model={model}

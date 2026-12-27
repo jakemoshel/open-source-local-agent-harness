@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>com.localagentharness.jarvis.desktop</string>
+  <key>CFBundleName</key><string>Jarvis Desktop</string>
+  <key>NSCalendarsFullAccessUsageDescription</key><string>Read calendars to avoid conflicts and add task blocks you authorize.</string>
+  <key>NSCalendarsUsageDescription</key><string>Read calendars and add authorized task blocks.</string>
+</dict></plist>

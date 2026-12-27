@@ -8,12 +8,11 @@ import type { PermissionStatus, ServiceInfo } from '@shared/types'
 import { cfg, files } from './config'
 import { audit } from './db'
 import { expandHome, loginEnv, paths } from './paths'
-import { allProfiles } from './profiles'
 
 const run = promisify(execFile)
 const UID = userInfo().uid
 const AGENTS_DIR = join(homedir(), 'Library/LaunchAgents')
-export const SELF_LABEL = 'com.macminijarvis.app'
+export const SELF_LABEL = 'com.localagentharness.jarvis'
 
 function kindOf(label: string, program: string | null): ServiceInfo['kind'] {
   const s = `${label} ${program ?? ''}`.toLowerCase()
@@ -146,10 +145,16 @@ export async function runDetached(name: string, script: string, args: string[]):
 /** Shell snippet: start Jarvis under its LaunchAgent when installed (so crashes restart it), else via open. */
 export const START_JARVIS_SH = `start_jarvis() {
   local APP="$1" PLIST="$HOME/Library/LaunchAgents/${SELF_LABEL}.plist" JOB="gui/$(id -u)/${SELF_LABEL}"
-  if launchctl print "$JOB" >/dev/null 2>&1; then
-    launchctl kickstart -k "$JOB" && return 0
-  elif [ -f "$PLIST" ]; then
-    launchctl bootstrap "gui/$(id -u)" "$PLIST" && return 0
+  if [ -f "$PLIST" ]; then
+    # launchd can still be removing the previous registration after bootout.
+    for attempt in 1 2 3 4 5; do
+      if launchctl print "$JOB" >/dev/null 2>&1; then
+        launchctl kickstart "$JOB" && return 0
+      else
+        launchctl bootstrap "gui/$(id -u)" "$PLIST" && return 0
+      fi
+      sleep 1
+    done
   fi
   open -g -a "$APP" --args --hidden
 }`
@@ -159,7 +164,7 @@ export function appBundlePath(): string {
 }
 
 export function scheduleSelfRestart(reason: string, actor: 'user' | 'agent' = 'agent'): { restarting: true } {
-  audit(actor, 'system', `Restarting Mac Mini Jarvis: ${reason}`)
+  audit(actor, 'system', `Restarting Jarvis: ${reason}`)
   setTimeout(() => {
     if (!app.isPackaged) {
       app.relaunch({ args: process.argv.slice(1).filter((a) => a !== '--hidden').concat('--hidden') })
@@ -222,24 +227,30 @@ export async function syncKeepAlive(): Promise<string> {
   const path = selfPlist()
   if (want) {
     mkdirSync(AGENTS_DIR, { recursive: true })
+    // A manually opened app keeps serving while launchd waits to take over at its next exit.
+    const supervisor = 'while [ "$(ps -p "$1" -o comm=)" = "$2" ]; do sleep 2; done; exec "$2" --hidden'
+    const args = ['/bin/sh', '-c', supervisor, SELF_LABEL, String(process.pid), process.execPath]
     const plist = `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
   <key>Label</key><string>${SELF_LABEL}</string>
-  <key>ProgramArguments</key><array><string>${xml(process.execPath)}</string><string>--hidden</string></array>
+  <key>ProgramArguments</key><array>${args.map(arg => `<string>${xml(arg)}</string>`).join('')}</array>
   <key>RunAtLoad</key><true/>
-  <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
+  <key>KeepAlive</key><dict><key>PathState</key><dict><key>${xml(path)}</key><true/></dict></dict>
   <key>ProcessType</key><string>Interactive</string>
   <key>ThrottleInterval</key><integer>10</integer>
-  <key>StandardErrorPath</key><string>${xml(join(homedir(), 'Library/Logs/Mac Mini Jarvis/launchd.log'))}</string>
+  <key>StandardErrorPath</key><string>${xml(join(homedir(), 'Library/Logs/Jarvis/launchd.log'))}</string>
 </dict>
 </plist>
 `
-    mkdirSync(join(homedir(), 'Library/Logs/Mac Mini Jarvis'), { recursive: true })
+    mkdirSync(join(homedir(), 'Library/Logs/Jarvis'), { recursive: true })
     writeFileSync(path, plist)
     app.setLoginItemSettings({ openAtLogin: false })
-    return 'Installed LaunchAgent: from next login, starts automatically and restarts after a crash'
+    if (!(await launchState(SELF_LABEL)).loaded) {
+      await run('/bin/launchctl', ['bootstrap', `gui/${UID}`, path], { timeout: 15000 })
+    }
+    return 'LaunchAgent registered. Jarvis restarts automatically when it exits.'
   }
   if (existsSync(path)) unlinkSync(path)
   app.setLoginItemSettings({ openAtLogin: cfg().ui.launchAtLogin })
@@ -257,7 +268,6 @@ export async function memoryBackup(): Promise<{ file: string; kept: number; item
     paths.skills,
     paths.config,
     paths.schedules,
-    paths.safeguards,
     paths.mcp,
     ...cfg().memory.contextRoots.map(expandHome)
   ].filter((p) => existsSync(p))
@@ -285,15 +295,11 @@ export async function hermesCutover(): Promise<{ stopped: string[]; enabledGatew
   if (!stopped.length) notes.push('No Hermes LaunchAgents found — stop the Hermes gateway manually if it is still running.')
   const enabledGateways: string[] = []
   const c = structuredClone(cfg())
-  // Inbound iMessages are routed by profile contacts; the owner profile always has at least one.
-  if (allProfiles().some((p) => p.enabled && p.handles.length)) {
-    c.gateways.imessage.enabled = true
-    enabledGateways.push('imessage')
-  } else notes.push('iMessage left off: no allowed senders configured.')
-  if (c.gateways.slack.allowedUsers.length) {
-    c.gateways.slack.enabled = true
-    enabledGateways.push('slack')
-  }
+  // Inbound iMessages are accepted only from the owner's number, which is always set.
+  c.gateways.imessage.enabled = true
+  enabledGateways.push('imessage')
+  c.gateways.slack.enabled = true
+  enabledGateways.push('slack')
   files.config.write(c)
   const enabledSchedules: string[] = []
   files.schedules.write({

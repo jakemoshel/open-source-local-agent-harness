@@ -152,6 +152,7 @@ test('exact terminal IDs take precedence over another session with that name', a
 test('invalid terminal wait patterns and keys cannot execute the command', async () => {
   const f = await fixture()
   await assert.rejects(f.api.sendToTerminal(f.terminal.id, { input: 'side-effect', until: '[', waitMs: 0 }), /Invalid until/)
+  await assert.rejects(f.api.sendToTerminal(f.terminal.id, { input: 'side-effect', until: 'a'.repeat(513), waitMs: 0 }), /Pattern exceeds 512 characters/)
   await assert.rejects(f.api.sendToTerminal(f.terminal.id, { input: 'side-effect', keys: ['invalid'], waitMs: 0 }), /Unknown key/)
   assert.deepEqual(f.writes, [])
   await f.api.sendToTerminal(f.terminal.id, { input: 'valid', waitMs: 0 })
@@ -208,4 +209,17 @@ test('terminal reads and pattern waits clean large backspace-heavy output', asyn
   const sent = await f.api.sendToTerminal(f.terminal.id, { input: 'command', until: '^ready$', waitMs: 0 })
   assert.equal(sent.output, expected)
   assert.equal(sent.matched, true)
+})
+
+test('catastrophic wait regex is isolated from the main process and command retry is warned against', async () => {
+  const f = await fixture()
+  let command
+  f.child.stdin.write = text => { command = text; f.child.stdout.emit('data', 'a'.repeat(36) + '!'); return true }
+  const started = Date.now()
+  await assert.rejects(
+    f.api.sendToTerminal(f.terminal.id, { input: 'run-once', until: '^(a+)+$', waitMs: 0 }),
+    /pattern exceeded its 25 ms limit.*may have run.*inspect with terminal_read/i
+  )
+  assert.ok(Date.now() - started < 1000, 'a pathological regex must not stall the Jarvis event loop')
+  assert.equal(command, 'run-once\r', 'protecting regex evaluation must not silently drop the command')
 })

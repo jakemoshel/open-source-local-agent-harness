@@ -1,5 +1,5 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
-import { createInterface } from 'node:readline'
+import { LineFramer } from '@shared/jsonl'
 import { AsyncQueue } from './steering'
 
 interface RpcNotification { method: string; params: Record<string, any> }
@@ -17,16 +17,25 @@ export class CodexRpc {
   /** Sees every notification as it is read, before any request that follows it is answered (the event queue lags behind). */
   onNotification?: (msg: RpcNotification) => void
 
-  constructor(bin: string, env: Record<string, string>, cwd: string) {
-    this.child = spawn(bin, ['app-server', '-c', 'forced_login_method="chatgpt"'], { env, cwd, stdio: 'pipe' })
-    const lines = createInterface({ input: this.child.stdout })
-    lines.on('line', (line) => {
+  constructor(bin: string, env: Record<string, string>, cwd: string, overrides: string[] = []) {
+    this.child = spawn(bin, ['app-server', '-c', 'forced_login_method="chatgpt"', ...overrides.flatMap(value => ['-c', value])], { env, cwd, stdio: 'pipe' })
+    const onLine = (line: string) => {
       // The app-server speaks JSON-RPC on stdout; anything else (a stray log line) is not a protocol error.
       if (!line.trimStart().startsWith('{')) return
+      let msg: any
       try {
-        const msg = JSON.parse(line)
+        msg = JSON.parse(line)
+      } catch {
+        // V8's parse error can quote transcript or prompt text.
+        this.fail(new Error(`Invalid Codex app-server message: SyntaxError: invalid JSON (frame length ${Buffer.byteLength(line)} bytes)`))
+        return
+      }
+      try {
+        if (!msg || typeof msg !== 'object') return
+        // Readers index params directly; a notification without them must not crash the run.
+        if (msg.method && (!msg.params || typeof msg.params !== 'object')) msg.params = {}
         if (msg.method && msg.id !== undefined) {
-          void this.answer(msg.id, msg.method, msg.params ?? {})
+          void this.answer(msg.id, msg.method, msg.params)
         } else if (msg.id !== undefined) {
           const p = this.pending.get(msg.id)
           if (!p) return
@@ -39,15 +48,21 @@ export class CodexRpc {
           this.events.push(msg)
         }
       } catch (err) {
-        this.fail(new Error(`Invalid Codex app-server message: ${String(err)}`))
+        this.fail(new Error(`Codex app-server message handler failed: ${String(err)}`))
       }
+    }
+    // JSON Lines frames end at LF. Unicode separators are legal inside JSON strings.
+    const framer = new LineFramer()
+    this.child.stdout.setEncoding('utf8')
+    this.child.stdout.on('data', (chunk: string) => {
+      for (const line of framer.push(chunk)) onLine(line.replace(/\r$/, ''))
     })
+    this.child.stdout.on('end', () => { if (framer.pendingLength) onLine(framer.take()) })
     this.child.stderr.setEncoding('utf8')
     this.child.stderr.on('data', (chunk: string) => { this.stderrTail = (this.stderrTail + chunk).slice(-2000) })
     this.child.stdin.on('error', (err) => this.fail(err))
     this.child.on('error', (err) => this.fail(new Error(`Could not start Codex app-server: ${err.message}`)))
     this.child.on('close', (code) => {
-      lines.close()
       if (!this.closed) this.fail(new Error(`Codex app-server exited (${code}) before the turn completed${this.stderrDetail()}`))
     })
   }
@@ -102,9 +117,17 @@ export class CodexRpc {
     this.pending.clear()
     this.events.end(err)
     try { this.child.stdin.end() } catch { /* already gone */ }
-    this.child.kill('SIGTERM')
-    const kill = setTimeout(() => { if (this.child.exitCode === null) this.child.kill('SIGKILL') }, 3000)
+    // Codex rotates its refresh token and then writes auth.json; a kill in between logs the subscription out. A normal close
+    // lets the app-server exit on end of input; it is signalled only if it lingers, or at once after a protocol failure.
+    const running = () => this.child.exitCode === null && this.child.signalCode === null
+    const term = setTimeout(() => { if (running()) this.child.kill('SIGTERM') }, err ? 0 : CodexRpc.EXIT_GRACE_MS)
+    const kill = setTimeout(() => { if (running()) this.child.kill('SIGKILL') }, (err ? 0 : CodexRpc.EXIT_GRACE_MS) + 3000)
+    term.unref()
     kill.unref()
-    this.child.once('close', () => clearTimeout(kill))
+    this.child.once('close', () => { clearTimeout(term); clearTimeout(kill) })
   }
+
+  get isClosed(): boolean { return this.closed }
+
+  static EXIT_GRACE_MS = Number(process.env.JARVIS_CODEX_EXIT_GRACE_MS ?? 10_000)
 }

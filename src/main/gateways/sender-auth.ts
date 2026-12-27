@@ -1,18 +1,20 @@
-import { readFileSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
-import { ROOT_HOME } from '../profile-context'
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { dirname, join } from 'node:path'
+
+const ownerFile = () => join(process.env.JARVIS_HOME ?? join(homedir(), '.jarvis'), 'owner.json')
 
 /**
- * Fixed ingress identities, read once from ~/.jarvis/owner.json ({"phone": "+15551234567", "slack": "U0123ABCD"}) or
- * JARVIS_OWNER_PHONE / JARVIS_OWNER_SLACK. No harness operation writes them, so message text, profile edits and legacy
- * allowlists cannot grant access. An identity left unset blocks that gateway entirely.
+ * Fixed ingress identities, read from ~/.jarvis/owner.json ({"phone": "+15551234567", "slack": "U0123ABCD"}) or
+ * JARVIS_OWNER_PHONE / JARVIS_OWNER_SLACK. No agent operation writes them, so message text and config cannot
+ * grant access. An identity left unset blocks that gateway entirely.
  */
 let owner: { phone: string | null; slack: string | null } | null = null
 
 function ownerIds(): { phone: string | null; slack: string | null } {
   if (owner) return owner
   let file: { phone?: unknown; slack?: unknown } = {}
-  try { file = JSON.parse(readFileSync(join(ROOT_HOME, 'owner.json'), 'utf8')) } catch { /* not configured */ }
+  try { file = JSON.parse(readFileSync(ownerFile(), 'utf8')) } catch { /* not configured */ }
   const slack = process.env.JARVIS_OWNER_SLACK ?? file.slack
   owner = {
     phone: normalizedPhone(process.env.JARVIS_OWNER_PHONE ?? file.phone),
@@ -27,7 +29,9 @@ export function setOwnerIds(next: { phone?: string; slack?: string }): { phone: 
   if (next.phone?.trim() && !phone) throw new Error('Use a phone number with country code, like +15551234567')
   const slack = next.slack?.trim() || null
   if (slack && !/^[UW][A-Z0-9]+$/.test(slack)) throw new Error('Slack member IDs look like U0123ABCD')
-  writeFileSync(join(ROOT_HOME, 'owner.json'), JSON.stringify({ ...(phone ? { phone } : {}), ...(slack ? { slack } : {}) }, null, 2) + '\n', { mode: 0o600 })
+  const target = ownerFile()
+  mkdirSync(dirname(target), { recursive: true })
+  writeFileSync(target, JSON.stringify({ ...(phone ? { phone } : {}), ...(slack ? { slack } : {}) }, null, 2) + '\n', { mode: 0o600 })
   owner = null
   return ownerIds()
 }
